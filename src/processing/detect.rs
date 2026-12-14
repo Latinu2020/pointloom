@@ -1,0 +1,468 @@
+//! Finds planes (walls, floors, roofs) and cylinders (pipes) in a scan.
+//!
+//! The scan is thinned to an even grid and every point gets a normal (as for the surface). Planes grow outwards from
+//! a seed over neighbours with the same normal on the same plane. Of what is left, neighbouring points form groups,
+//! and in each group RANSAC looks for the circle that the most normals point away from, along one axis.
+use super::surface::{dist2, prepared, Index, Node};
+use super::{Cloud, Pt, Quality};
+use anyhow::{ensure, Result};
+use nalgebra::{Matrix3, SymmetricEigen, Vector3};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+type V = Vector3<f64>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Wall,
+    Floor,
+    Slope,
+    Pipe,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Wall, Kind::Floor, Kind::Slope, Kind::Pipe];
+    pub fn name(self) -> &'static str {
+        [tr!("Pereți", "Walls"), tr!("Planșee", "Floors"), tr!("Plane înclinate", "Sloped planes"), tr!("Țevi", "Pipes")][self as usize]
+    }
+    /// The LAS class the preview colours the points with.
+    pub fn class(self) -> u8 {
+        [6, 9, 4, 10][self as usize]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Shape {
+    /// the rectangle around the points of the plane
+    Plane { corners: [[f32; 3]; 4] },
+    Pipe { a: [f32; 3], b: [f32; 3], r: f32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct Object {
+    pub kind: Kind,
+    pub shape: Shape,
+    pub points: usize,
+}
+
+impl Object {
+    pub fn describe(&self) -> String {
+        match &self.shape {
+            Shape::Plane { corners: c } => {
+                let len = |a: [f32; 3], b: [f32; 3]| dist2(a, b).sqrt();
+                format!("{:.1} × {:.1} m", len(c[0], c[1]), len(c[0], c[3]))
+            }
+            Shape::Pipe { a, b, r } => format!("Ø{:.0} mm, {:.1} m", r * 2000.0, dist2(*a, *b).sqrt()),
+        }
+    }
+}
+
+pub struct Detection {
+    pub origin: [f64; 3],
+    pub objects: Vec<Object>,
+    /// The thinned scan, coloured by what was found in it.
+    pub cloud: Arc<Cloud>,
+    /// For each point of `cloud`: 0 for none, else the object's index + 1.
+    owner: Vec<u32>,
+    pub spacing: f32,
+}
+
+impl Detection {
+    pub fn remove(&mut self, i: usize) {
+        self.objects.remove(i);
+        for o in &mut self.owner {
+            *o = match (*o as usize).cmp(&(i + 1)) {
+                std::cmp::Ordering::Less => *o,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => *o - 1,
+            };
+        }
+        self.recolor();
+    }
+
+    fn recolor(&mut self) {
+        for (p, &o) in Arc::make_mut(&mut self.cloud).points.iter_mut().zip(&self.owner) {
+            p.class = if o == 0 { 1 } else { self.objects[o as usize - 1].kind.class() };
+        }
+    }
+}
+
+fn v(p: [f32; 3]) -> V {
+    V::new(p[0] as f64, p[1] as f64, p[2] as f64)
+}
+fn f(p: V) -> [f32; 3] {
+    [p.x as f32, p.y as f32, p.z as f32]
+}
+
+/// Centre and normal of the plane that fits the points best.
+fn fit_plane(pts: &[Node], ids: &[u32]) -> (V, V) {
+    let c = ids.iter().fold(V::zeros(), |a, &i| a + v(pts[i as usize].pos)) / ids.len() as f64;
+    let mut m = Matrix3::zeros();
+    for &i in ids {
+        let d = v(pts[i as usize].pos) - c;
+        m += d * d.transpose();
+    }
+    let e = SymmetricEigen::new(m);
+    (c, e.eigenvectors.column(e.eigenvalues.imin()).into_owned())
+}
+
+/// The value at `t` (0..1) of a list.
+fn pick(sorted: &[f64], t: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * t) as usize]
+}
+
+/// The rectangle around the points of a plane, without the stray ones, and its two sides.
+fn rectangle(pts: &[Node], ids: &[u32], c: V, n: V) -> ([[f32; 3]; 4], f64, f64) {
+    let (u, w) = if n.z.abs() < 0.5 {
+        // a wall: one side along the floor, the other up
+        let u = n.cross(&V::z()).normalize();
+        (u, n.cross(&u))
+    } else {
+        // else along the directions the points spread most
+        let e1 = n.cross(&if n.x.abs() < 0.9 { V::x() } else { V::y() }).normalize();
+        let e2 = n.cross(&e1);
+        let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+        for &i in ids {
+            let d = v(pts[i as usize].pos) - c;
+            let (x, y) = (d.dot(&e1), d.dot(&e2));
+            (sxx, syy, sxy) = (sxx + x * x, syy + y * y, sxy + x * y);
+        }
+        let t = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+        let u = e1 * t.cos() + e2 * t.sin();
+        (u, n.cross(&u))
+    };
+    let range = |axis: V| {
+        let mut d: Vec<f64> = ids.iter().map(|&i| (v(pts[i as usize].pos) - c).dot(&axis)).collect();
+        d.sort_by(f64::total_cmp);
+        (pick(&d, 0.005), pick(&d, 0.995))
+    };
+    let ((u0, u1), (w0, w1)) = (range(u), range(w));
+    let at = |a: f64, b: f64| f(c + u * a + w * b);
+    ([at(u0, w0), at(u1, w0), at(u1, w1), at(u0, w1)], u1 - u0, w1 - w0)
+}
+
+/// Planes: grow from a seed while the next point has the same normal and lies on the same plane.
+fn planes(pts: &[Node], s: f32, ix: &Index, label: &mut [u32], objs: &mut Vec<Object>, cancel: &AtomicBool, say: &dyn Fn(f32, &str)) -> Result<()> {
+    let tol = (s as f64 * 0.7).max(0.015);
+    let reach = (s * 2.5).powi(2);
+    let min_pts = ((1.0 / (s * s)) as usize).max(60);
+    // 18 degrees
+    let cos = 0.965;
+    let (mut members, mut stack): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    for seed in 0..pts.len() {
+        if label[seed] != 0 {
+            continue;
+        }
+        if seed % 8192 == 0 {
+            ensure!(!cancel.load(Ordering::Relaxed), tr!("Oprit.", "Stopped."));
+            say(0.15 + 0.45 * seed as f32 / pts.len() as f32, tr!("Caut pereți și planșee", "Looking for walls and floors"));
+        }
+        let id = objs.len() as u32 + 2;
+        let (mut c, mut n) = (v(pts[seed].pos), v(pts[seed].n));
+        label[seed] = id;
+        members.clear();
+        members.push(seed as u32);
+        stack.clear();
+        stack.push(seed as u32);
+        let mut refit = 32;
+        while let Some(i) = stack.pop() {
+            let p = pts[i as usize].pos;
+            for j in ix.near(p) {
+                let q = &pts[j as usize];
+                // labels 0 (free) and 1 (tried, too small) can still join
+                if label[j as usize] > 1 || dist2(q.pos, p) > reach || v(q.n).dot(&n).abs() < cos || (v(q.pos) - c).dot(&n).abs() > tol {
+                    continue;
+                }
+                label[j as usize] = id;
+                members.push(j);
+                stack.push(j);
+            }
+            if members.len() >= refit {
+                refit *= 2;
+                (c, n) = fit_plane(pts, &members);
+            }
+        }
+        let mut ok = members.len() >= min_pts;
+        if ok {
+            (c, n) = fit_plane(pts, &members);
+            let rms = (members.iter().map(|&i| (v(pts[i as usize].pos) - c).dot(&n).powi(2)).sum::<f64>() / members.len() as f64).sqrt();
+            let (corners, a, b) = rectangle(pts, &members, c, n);
+            ok = rms < tol && a.min(b) >= 0.5;
+            if ok {
+                let kind = if n.z.abs() > 0.9 {
+                    Kind::Floor
+                } else if n.z.abs() < 0.3 {
+                    Kind::Wall
+                } else {
+                    Kind::Slope
+                };
+                objs.push(Object { kind, shape: Shape::Plane { corners }, points: members.len() });
+            }
+        }
+        if !ok {
+            for &i in &members {
+                label[i as usize] = 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A circle seen along an axis, with the points that lie on it.
+struct Candidate {
+    centre: V,
+    axis: V,
+    r: f64,
+    inliers: usize,
+}
+
+struct Limits {
+    s: f64,
+    tol: f64,
+    r_min: f64,
+    r_max: f64,
+}
+
+/// Does the point lie on the cylinder, with its normal pointing away from the axis?
+fn on_cylinder(p: &Node, centre: V, axis: V, r: f64, l: &Limits) -> bool {
+    let n = v(p.n);
+    if n.dot(&axis).abs() > 0.3 {
+        return false;
+    }
+    let q = v(p.pos) - centre;
+    let q = q - axis * q.dot(&axis);
+    let d = q.norm();
+    (d - r).abs() < l.tol && n.dot(&q).abs() > 0.85 * d
+}
+
+/// Two points of the same ring give the axis (both normals are perpendicular to it) and the centre (where the normals meet).
+fn trial(t: u64, pts: &[Node], comp: &[u32], l: &Limits) -> Option<Candidate> {
+    let mut rng = StdRng::seed_from_u64(t);
+    let a = &pts[comp[rng.gen_range(0..comp.len())] as usize];
+    let (pa, na) = (v(a.pos), v(a.n));
+    for _ in 0..16 {
+        let b = &pts[comp[rng.gen_range(0..comp.len())] as usize];
+        let (pb, nb) = (v(b.pos), v(b.n));
+        let d = (pb - pa).norm();
+        if d < 3.0 * l.s || d > 2.0 * l.r_max {
+            continue;
+        }
+        let axis = na.cross(&nb);
+        if axis.norm() < 0.35 {
+            continue;
+        }
+        let axis = axis.normalize();
+        let (qa, qb) = (pa - axis * pa.dot(&axis), pb - axis * pb.dot(&axis));
+        let (w, den) = (qb - qa, na.cross(&nb).dot(&axis));
+        let (ta, tb) = (w.cross(&nb).dot(&axis) / den, w.cross(&na).dot(&axis) / den);
+        let (ra, rb) = (ta.abs(), tb.abs());
+        if ra < l.r_min || ra > l.r_max || (ra - rb).abs() > 0.35 * ra {
+            continue;
+        }
+        let (centre, r) = (qa + na * ta, (ra + rb) * 0.5);
+        let inliers = comp.iter().filter(|&&i| on_cylinder(&pts[i as usize], centre, axis, r, l)).count();
+        return Some(Candidate { centre, axis, r, inliers });
+    }
+    None
+}
+
+/// Improves a candidate with all its points, and accepts it only if it looks like a pipe: long enough and
+/// seen from enough sides and along its whole length. Returns the pipe and the points on it.
+fn refine(c: &Candidate, pts: &[Node], comp: &[u32], l: &Limits) -> Option<(Object, Vec<u32>)> {
+    let inl = |centre, axis, r| comp.iter().copied().filter(|&i| on_cylinder(&pts[i as usize], centre, axis, r, l)).collect::<Vec<u32>>();
+    let first = inl(c.centre, c.axis, c.r);
+    // the axis: the direction all normals are perpendicular to
+    let mut m = Matrix3::zeros();
+    for &i in &first {
+        let n = v(pts[i as usize].n);
+        m += n * n.transpose();
+    }
+    let e = SymmetricEigen::new(m);
+    let axis: V = e.eigenvectors.column(e.eigenvalues.imin()).into_owned();
+    let p0 = first.iter().fold(V::zeros(), |a, &i| a + v(pts[i as usize].pos)) / first.len() as f64;
+    let e1 = axis.cross(&if axis.x.abs() < 0.9 { V::x() } else { V::y() }).normalize();
+    let e2 = axis.cross(&e1);
+    // circle through the points seen along the axis: x² + y² + A x + B y + C = 0, least squares
+    let (mut a, mut rhs) = (Matrix3::zeros(), V::zeros());
+    for &i in &first {
+        let d = v(pts[i as usize].pos) - p0;
+        let (x, y) = (d.dot(&e1), d.dot(&e2));
+        let row = V::new(x, y, 1.0);
+        a += row * row.transpose();
+        rhs -= row * (x * x + y * y);
+    }
+    let abc = a.lu().solve(&rhs)?;
+    let r = (abc.x * abc.x / 4.0 + abc.y * abc.y / 4.0 - abc.z).max(0.0).sqrt();
+    if r < l.r_min || r > l.r_max {
+        return None;
+    }
+    let centre = p0 + e1 * (-abc.x / 2.0) + e2 * (-abc.y / 2.0);
+    let on = inl(centre, axis, r);
+    if on.len() < 120 {
+        return None;
+    }
+    let (mut along, mut angle): (Vec<f64>, [bool; 12]) = (Vec::with_capacity(on.len()), [false; 12]);
+    for &i in &on {
+        let d = v(pts[i as usize].pos) - centre;
+        along.push(d.dot(&axis));
+        let t = d.dot(&e2).atan2(d.dot(&e1));
+        angle[(((t / std::f64::consts::TAU + 0.5) * 12.0) as usize).min(11)] = true;
+    }
+    along.sort_by(f64::total_cmp);
+    let (t0, t1) = (pick(&along, 0.01), pick(&along, 0.99));
+    if t1 - t0 < 3.0 * r || angle.iter().filter(|&&b| b).count() < 4 {
+        return None;
+    }
+    let step = r.max(4.0 * l.s);
+    let bins = ((t1 - t0) / step).ceil() as usize + 1;
+    let mut seen = vec![false; bins];
+    for &t in along.iter().filter(|&&t| t >= t0 && t <= t1) {
+        seen[((t - t0) / step) as usize] = true;
+    }
+    if (seen.iter().filter(|&&b| b).count() as f64) < 0.6 * bins as f64 {
+        return None;
+    }
+    let shape = Shape::Pipe { a: f(centre + axis * t0), b: f(centre + axis * t1), r: r as f32 };
+    Some((Object { kind: Kind::Pipe, shape, points: on.len() }, on))
+}
+
+/// Pipes: what the planes left is split into groups of touching points, each group is searched for cylinders.
+fn pipes(pts: &[Node], s: f32, ix: &Index, label: &mut [u32], objs: &mut Vec<Object>, cancel: &AtomicBool, say: &dyn Fn(f32, &str)) -> Result<()> {
+    let l = Limits { s: s as f64, tol: (s as f64).max(0.01), r_min: (2.0 * s as f64).max(0.015), r_max: 1.0 };
+    let reach = (s * 2.5).powi(2);
+    let mut seen = vec![false; pts.len()];
+    let mut stack = Vec::new();
+    for seed in 0..pts.len() {
+        if label[seed] > 1 || seen[seed] {
+            continue;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), tr!("Oprit.", "Stopped."));
+        say(0.65 + 0.3 * seed as f32 / pts.len() as f32, tr!("Caut țevi", "Looking for pipes"));
+        let mut comp = vec![seed as u32];
+        seen[seed] = true;
+        stack.push(seed as u32);
+        while let Some(i) = stack.pop() {
+            for j in ix.near(pts[i as usize].pos) {
+                if label[j as usize] <= 1 && !seen[j as usize] && dist2(pts[j as usize].pos, pts[i as usize].pos) <= reach {
+                    seen[j as usize] = true;
+                    comp.push(j);
+                    stack.push(j);
+                }
+            }
+        }
+        // a pipe in a group, then the same search in what remains
+        for _ in 0..20 {
+            if comp.len() < 120 {
+                break;
+            }
+            let best = (0..400u64).into_par_iter().filter_map(|t| trial(t, pts, &comp, &l)).max_by_key(|c| c.inliers);
+            let Some((obj, on)) = best.filter(|c| c.inliers >= 120).and_then(|c| refine(&c, pts, &comp, &l)) else { break };
+            let id = objs.len() as u32 + 2;
+            for &i in &on {
+                label[i as usize] = id;
+            }
+            objs.push(obj);
+            comp.retain(|&i| label[i as usize] <= 1);
+        }
+    }
+    Ok(())
+}
+
+/// A strip of a pipe wall seen as a plane: it touches a pipe, runs along its axis and is no wider than the pipe.
+fn is_pipe_strip(o: &Object, pipes: &[(V, V, f64)]) -> bool {
+    let Shape::Plane { corners: c } = &o.shape else { return false };
+    let (p0, p1, p3) = (v(c[0]), v(c[1]), v(c[3]));
+    let n = (p1 - p0).cross(&(p3 - p0)).normalize();
+    let centre = (p0 + v(c[2])) * 0.5;
+    let width = (p1 - p0).norm().min((p3 - p0).norm());
+    pipes.iter().any(|&(a, d, r)| {
+        let off = centre - a;
+        let lateral = (off - d * off.dot(&d)).norm();
+        n.dot(&d).abs() < 0.25 && (n.dot(&off).abs() - r).abs() < 0.2 * r + 0.03 && lateral < 1.3 * r && width < 2.2 * r
+    })
+}
+
+pub fn detect(cloud: &Cloud, quality: Quality, cancel: &AtomicBool, say: &dyn Fn(f32, &str)) -> Result<Detection> {
+    say(0.02, tr!("Uniformizez punctele", "Evening out the points"));
+    let (pts, s) = prepared(cloud, quality);
+    ensure!(pts.len() >= 200, tr!("Prea puține puncte pentru detecție.", "Too few points for detection."));
+    ensure!(!cancel.load(Ordering::Relaxed), tr!("Oprit.", "Stopped."));
+    let ix = Index::new(&pts, s * 3.0);
+    let (mut label, mut objs) = (vec![0u32; pts.len()], Vec::new());
+    planes(&pts, s, &ix, &mut label, &mut objs, cancel, say)?;
+    pipes(&pts, s, &ix, &mut label, &mut objs, cancel, say)?;
+    say(0.97, tr!("Aranjez rezultatul", "Arranging the result"));
+    // planes that are only strips of a pipe wall are not walls
+    let axes: Vec<(V, V, f64)> = objs.iter().filter_map(|o| if let Shape::Pipe { a, b, r } = o.shape { Some((v(a), (v(b) - v(a)).normalize(), r as f64)) } else { None }).collect();
+    let strip: Vec<bool> = objs.iter().map(|o| is_pipe_strip(o, &axes)).collect();
+    // largest first within each kind, as the lists show them
+    let mut order: Vec<usize> = (0..objs.len()).filter(|&i| !strip[i]).collect();
+    order.sort_by_key(|&i| (objs[i].kind as usize, std::cmp::Reverse(objs[i].points)));
+    let mut new_id = vec![0u32; objs.len()];
+    for (pos, &old) in order.iter().enumerate() {
+        new_id[old] = pos as u32 + 1;
+    }
+    let owner: Vec<u32> = label.iter().map(|&l| if l >= 2 { new_id[l as usize - 2] } else { 0 }).collect();
+    let objects = order.iter().map(|&i| objs[i].clone()).collect();
+    let points = pts.iter().map(|n| Pt { pos: n.pos, rgb: n.rgb, intensity: 0, class: 1, file: 0, _pad: [0; 2] }).collect();
+    let cloud = Cloud {
+        origin: cloud.origin,
+        points,
+        total: pts.len() as u64,
+        has_rgb: cloud.has_rgb,
+        colourful: cloud.colourful,
+        gain: cloud.gain,
+        min: cloud.min,
+        max: cloud.max,
+        core: cloud.core,
+    };
+    let mut d = Detection { origin: cloud.origin, objects, cloud: Arc::new(cloud), owner, spacing: s };
+    d.recolor();
+    Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wall, a floor and a pipe of 100 mm radius with a little noise.
+    fn scene() -> Cloud {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut points = Vec::new();
+        let mut put = |p: [f32; 3], rng: &mut StdRng| {
+            let j = |rng: &mut StdRng| rng.gen_range(-0.002..0.002f32);
+            points.push(Pt { pos: [p[0] + j(rng), p[1] + j(rng), p[2] + j(rng)], rgb: [200; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] });
+        };
+        for a in 0..400 {
+            for b in 0..250 {
+                put([0.0, a as f32 * 0.015, b as f32 * 0.012], &mut rng); // wall x = 0, 6 x 3 m
+            }
+        }
+        for a in 0..300 {
+            for b in 0..400 {
+                put([a as f32 * 0.015, b as f32 * 0.015, 0.0], &mut rng); // floor, 4.5 x 6 m
+            }
+        }
+        for a in 0..300 {
+            for k in 0..60 {
+                let t = k as f32 / 60.0 * std::f32::consts::TAU;
+                put([2.5 + 0.1 * t.cos(), 0.5 + a as f32 * 0.01, 1.5 + 0.1 * t.sin()], &mut rng); // pipe along y
+            }
+        }
+        Cloud { total: points.len() as u64, points, min: [0.0; 3], max: [4.5, 6.0, 3.0], core: [[0.0; 3], [4.5, 6.0, 3.0]], gain: 1.0, ..Default::default() }
+    }
+
+    #[test]
+    fn finds_the_wall_the_floor_and_the_pipe() {
+        let d = detect(&scene(), Quality::Normal, &AtomicBool::new(false), &|_, _| {}).unwrap();
+        let count = |k| d.objects.iter().filter(|o| o.kind == k).count();
+        assert!(count(Kind::Wall) >= 1 && count(Kind::Floor) >= 1, "{:?}", d.objects.iter().map(|o| (o.kind, o.describe())).collect::<Vec<_>>());
+        let pipes: Vec<_> = d.objects.iter().filter(|o| o.kind == Kind::Pipe).collect();
+        assert_eq!(pipes.len(), 1, "{:?}", d.objects.iter().map(|o| (o.kind, o.describe())).collect::<Vec<_>>());
+        let Shape::Pipe { r, a, b } = pipes[0].shape else { unreachable!() };
+        assert!((r - 0.1).abs() < 0.01, "radius {r}");
+        assert!((dist2(a, b).sqrt() - 3.0).abs() < 0.3);
+    }
+}

@@ -1,0 +1,834 @@
+//! The window: the scan and the reconstruction on the left, the 3D view in the middle, the display on the right.
+use super::render::{nice, turbo, Camera, Color, Renderer, Scene};
+use super::theme::{self, bold, Palette};
+use super::plan::PlanView;
+use crate::processing::{contour, detect, dxf, export::export, reconstruct, Cloud, Detection, Kind, Mesh, Params, Quality, Surface};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, RichText, Sense, Stroke};
+use egui_phosphor::regular as icon;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+enum Done {
+    Cloud(Cloud),
+    Mesh(Mesh, f32, f32),
+    Saved(PathBuf),
+    Found(Detection),
+    Contours(contour::Output),
+}
+
+/// Work on another thread.
+struct Job {
+    cancel: Arc<AtomicBool>,
+    state: Arc<Mutex<(f32, String)>>,
+    rx: Receiver<anyhow::Result<Done>>,
+}
+
+pub struct App {
+    files: Vec<PathBuf>,
+    cloud: Option<Arc<Cloud>>,
+    mesh: Option<Arc<Mesh>>,
+    /// cell (m) and time (s) of the last reconstruction
+    info: (f32, f32),
+    params: Params,
+    auto_cell: bool,
+    job: Option<Job>,
+    message: String,
+    failed: bool,
+    dark: bool,
+    scene: Scene,
+    cutting: bool,
+    plan: PlanView,
+    /// the contour window instead of the 3D view
+    contours: bool,
+    detection: Option<Detection>,
+    /// which kinds of objects go into the DXF
+    export_kinds: [bool; 4],
+    /// the preview shows the detected objects
+    want_found: bool,
+    shown_found: bool,
+    /// the box the view is framed on
+    core: [[f32; 3]; 2],
+    renderer: Arc<Mutex<Renderer>>,
+    /// tests: POINTLOOM_SHOT=<file.ppm> saves a picture of the window when it is idle, then closes it
+    shot: Option<(PathBuf, u32)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+        theme::fonts(&cc.egui_ctx);
+        let mut app = App {
+            files: Vec::new(),
+            cloud: None,
+            mesh: None,
+            info: (0.0, 0.0),
+            params: Params::default(),
+            auto_cell: true,
+            job: None,
+            message: tr!("Deschide o scanare LAS, LAZ sau E57", "Open a LAS, LAZ or E57 scan").into(),
+            failed: false,
+            dark: std::env::var_os("POINTLOOM_LIGHT").is_none(),
+            scene: Scene {
+                cam: Camera { yaw: -0.7, pitch: 0.45, dist: 10.0, target: Default::default(), ortho: false },
+                min: [-5.0; 3],
+                max: [5.0; 3],
+                points: true,
+                mesh: true,
+                wire: false,
+                grid: true,
+                color: Color::Height,
+                point_size: 2.0,
+                share: 1.0,
+                cut: [f32::MIN, f32::MAX],
+                gain: 1.0,
+                heights: [0.0, 1.0],
+                relief: 1.0,
+                sky: [[0.0; 3]; 2],
+                ink: [0.0; 3],
+            },
+            cutting: false,
+            plan: PlanView::default(),
+            contours: false,
+            detection: None,
+            export_kinds: [true; 4],
+            want_found: false,
+            shown_found: false,
+            core: [[-5.0; 3], [5.0; 3]],
+            renderer: Default::default(),
+            shot: std::env::var_os("POINTLOOM_SHOT").map(|p| (p.into(), 0)),
+        };
+        app.set_theme(&cc.egui_ctx);
+        app.add(files);
+        app
+    }
+
+    fn pal(&self) -> Palette {
+        theme::palette(self.dark)
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        theme::apply(ctx, &p);
+        self.scene.sky = p.sky;
+        self.scene.ink = [p.text.r(), p.text.g(), p.text.b()].map(|c| c as f32 / 255.0);
+    }
+
+    // ------------------------------------------------------------ work
+    fn run(&mut self, f: impl FnOnce(&AtomicBool, &(dyn Fn(f32, &str) + Sync)) -> anyhow::Result<Done> + Send + 'static) {
+        if let Some(j) = &self.job {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new((0.0, tr!("Pornesc", "Starting").to_string())));
+        self.job = Some(Job { cancel: cancel.clone(), state: state.clone(), rx });
+        self.failed = false;
+        std::thread::spawn(move || {
+            let r = f(&cancel, &|p, m| *state.lock().unwrap() = (p, m.to_string()));
+            let _ = tx.send(r);
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(j) = &self.job else { return };
+        let r = match j.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!(tr!("Operația s-a oprit neașteptat.", "The operation stopped unexpectedly."))),
+        };
+        let stopped = j.cancel.load(Ordering::Relaxed);
+        self.job = None;
+        match r {
+            Ok(Done::Cloud(c)) => {
+                let c = Arc::new(c);
+                self.message = tr!(format!("{} puncte încărcate", thousands(c.total)), format!("{} points loaded", thousands(c.total)));
+                self.scene.min = c.min;
+                self.scene.max = c.max;
+                self.core = c.core;
+                self.scene.gain = c.gain;
+                self.scene.heights = [c.core[0][2], c.core[1][2]];
+                self.cutting = false;
+                self.scene.cut = [f32::MIN, f32::MAX];
+                self.scene.color = if c.has_rgb { Color::Rgb } else { Color::Height };
+                (self.scene.points, self.mesh, self.detection) = (true, None, None);
+                (self.want_found, self.shown_found) = (false, false);
+                self.renderer.lock().unwrap().set_cloud(c.clone());
+                self.cloud = Some(c);
+                self.scene.cam.fit(self.core[0], self.core[1]);
+                if self.shot.is_some() && std::env::var_os("POINTLOOM_MESH").is_some() {
+                    self.build();
+                } else if self.shot.is_some() && std::env::var_os("POINTLOOM_DETECT").is_some() {
+                    self.find();
+                } else if let (true, Ok(spec)) = (self.shot.is_some(), std::env::var("POINTLOOM_CUT")) {
+                    let c = self.cloud.clone().unwrap();
+                    self.plan.preset(&c, &spec);
+                    self.contours = true;
+                    self.extract();
+                }
+            }
+            Ok(Done::Mesh(m, cell, secs)) => {
+                self.message = tr!(format!("Suprafață gata: {} triunghiuri în {secs:.1} s", thousands(m.faces.len() as u64)), format!("Surface ready: {} triangles in {secs:.1} s", thousands(m.faces.len() as u64)));
+                self.info = (cell, secs);
+                let m = Arc::new(m);
+                self.renderer.lock().unwrap().set_mesh(m.clone());
+                self.mesh = Some(m);
+                (self.scene.mesh, self.scene.points) = (true, false);
+                // the shape of a grey scan is easier to read without its grey tones
+                if self.scene.color == Color::Rgb && !self.cloud.as_ref().is_some_and(|c| c.colourful) {
+                    self.scene.color = Color::Plain;
+                }
+            }
+            Ok(Done::Found(d)) => {
+                self.message = tr!(format!("{} obiecte găsite (puncte la {:.1} cm)", d.objects.len(), d.spacing * 100.0), format!("{} objects found (points at {:.1} cm)", d.objects.len(), d.spacing * 100.0));
+                self.detection = Some(d);
+                self.want_found = true;
+                self.shown_found = false;
+            }
+            Ok(Done::Contours(o)) => {
+                self.message = if o.terrain.is_some() { tr!(format!("{} curbe de nivel", o.lines.len()), format!("{} contour lines", o.lines.len())) } else { tr!(format!("{} linii de contur", o.lines.len()), format!("{} contour lines", o.lines.len())) };
+                self.plan.set_output(o);
+                if let (true, Ok(path), Some(c)) = (self.shot.is_some(), std::env::var("POINTLOOM_DXF"), &self.cloud) {
+                    self.message = format!("{:?}", dxf::write_polylines(&self.plan.polys(c.origin), Path::new(&path)));
+                }
+            }
+            Ok(Done::Saved(p)) => self.message = tr!(format!("Salvat: {}", p.display()), format!("Saved: {}", p.display())),
+            Err(_) if stopped => self.message = tr!("Oprit", "Stopped").into(),
+            Err(e) => {
+                self.message = format!("{e:#}");
+                self.failed = true;
+            }
+        }
+    }
+
+    fn add(&mut self, paths: Vec<PathBuf>) {
+        let is_scan = |p: &Path| p.extension().is_some_and(|e| ["las", "laz", "e57"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let before = self.files.len();
+        for p in paths.into_iter().filter(|p| is_scan(p)) {
+            if !self.files.contains(&p) {
+                self.files.push(p);
+            }
+        }
+        if self.files.len() > before {
+            self.load();
+        }
+    }
+
+    fn load(&mut self) {
+        let files = self.files.clone();
+        self.run(move |cancel, say| Ok(Done::Cloud(Cloud::load(&files, cancel, say)?)));
+    }
+
+    fn open(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter(tr!("Scanări LAS, LAZ, E57", "LAS, LAZ, E57 scans"), &["las", "laz", "e57"]).pick_files() {
+            self.add(p);
+        }
+    }
+
+    fn remove(&mut self, i: usize) {
+        self.files.remove(i);
+        if !self.files.is_empty() {
+            return self.load();
+        }
+        if let Some(j) = self.job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        (self.cloud, self.mesh, self.detection) = (None, None, None);
+        (self.want_found, self.shown_found) = (false, false);
+        self.message = tr!("Deschide o scanare LAS, LAZ sau E57", "Open a LAS, LAZ or E57 scan").into();
+    }
+
+    fn build(&mut self) {
+        let Some(cloud) = self.cloud.clone() else { return };
+        let mut p = self.params.clone();
+        if self.auto_cell {
+            p.cell = 0.0;
+        }
+        self.run(move |cancel, say| {
+            let t = Instant::now();
+            let (m, cell) = reconstruct(&cloud, &p, cancel, say)?;
+            Ok(Done::Mesh(m, cell, t.elapsed().as_secs_f32()))
+        });
+    }
+
+    fn extract(&mut self) {
+        let Some(cloud) = self.cloud.clone() else { return };
+        let req = self.plan.request(&cloud);
+        self.run(move |cancel, say| Ok(Done::Contours(contour::extract(&cloud, &req, cancel, say)?)));
+    }
+
+    fn save_contours(&mut self) {
+        let Some(c) = &self.cloud else { return };
+        let polys = self.plan.polys(c.origin);
+        let name = self.files.first().and_then(|f| f.file_stem()).map_or("contur".into(), |s| s.to_string_lossy().into_owned());
+        if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).set_file_name(format!("{name}_contur.dxf")).save_file() {
+            self.run(move |_, say| {
+                say(0.5, tr!("Scriu desenul", "Writing the drawing"));
+                dxf::write_polylines(&polys, &p)?;
+                Ok(Done::Saved(p))
+            });
+        }
+    }
+
+    fn find(&mut self) {
+        let Some(cloud) = self.cloud.clone() else { return };
+        let q = self.params.quality;
+        self.run(move |cancel, say| Ok(Done::Found(detect(&cloud, q, cancel, say)?)));
+    }
+
+    fn save_dxf(&mut self) {
+        let Some(d) = &self.detection else { return };
+        let objects: Vec<_> = d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned().collect();
+        let origin = d.origin;
+        let name = self.files.first().and_then(|f| f.file_stem()).map_or("obiecte".into(), |s| s.to_string_lossy().into_owned());
+        if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).set_file_name(format!("{name}.dxf")).save_file() {
+            self.run(move |_, say| {
+                say(0.5, tr!("Scriu desenul", "Writing the drawing"));
+                dxf::write(&objects.iter().collect::<Vec<_>>(), origin, &p)?;
+                Ok(Done::Saved(p))
+            });
+        }
+    }
+
+    /// Shows the detected objects, or the scan, in the preview as the checkbox says.
+    fn sync_view(&mut self) {
+        if self.want_found == self.shown_found {
+            return;
+        }
+        let (Some(c), Some(d)) = (&self.cloud, &self.detection) else { return };
+        let mut r = self.renderer.lock().unwrap();
+        if self.want_found {
+            r.set_cloud(d.cloud.clone());
+            (self.scene.color, self.scene.points) = (Color::Class, true);
+        } else {
+            r.set_cloud(c.clone());
+            self.scene.color = if c.colourful { Color::Rgb } else { Color::Height };
+        }
+        self.shown_found = self.want_found;
+    }
+
+    fn save(&mut self, ext: &'static str) {
+        let Some(mesh) = self.mesh.clone() else { return };
+        let name = self.files.first().and_then(|f| f.file_stem()).map_or("model".into(), |s| s.to_string_lossy().into_owned());
+        if let Some(p) = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(format!("{name}.{ext}")).save_file() {
+            self.run(move |_, say| {
+                say(0.5, tr!("Scriu fișierul", "Writing the file"));
+                export(&mesh, &p)?;
+                Ok(Done::Saved(p))
+            });
+        }
+    }
+
+    // ------------------------------------------------------------ panels
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(p.bar).inner_margin(egui::Margin::symmetric(14.0, 8.0))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::POLYGON).size(21.0).color(p.accent));
+                ui.label(RichText::new("Pointloom").font(bold(16.0)));
+                ui.add_space(10.0);
+                if ui.button(tr!(format!("{}  Deschide scanare", icon::FOLDER_OPEN), format!("{}  Open scan", icon::FOLDER_OPEN))).on_hover_text("Ctrl+O").clicked() {
+                    self.open();
+                }
+                ui.add_enabled_ui((self.mesh.is_some() || self.detection.is_some()) && self.job.is_none(), |ui| {
+                    ui.menu_button(tr!(format!("{}  Exportă", icon::EXPORT), format!("{}  Export", icon::EXPORT)), |ui| {
+                        for (ext, what) in [("obj", tr!("OBJ  ·  Blender, 3ds Max, ReCap", "OBJ  ·  Blender, 3ds Max, ReCap")), ("ply", "PLY  ·  MeshLab, CloudCompare"), ("stl", tr!("STL  ·  imprimare 3D, CAD", "STL  ·  3D printing, CAD"))] {
+                            if ui.add_enabled(self.mesh.is_some(), egui::Button::new(what)).clicked() {
+                                ui.close_menu();
+                                self.save(ext);
+                            }
+                        }
+                        ui.separator();
+                        if ui.add_enabled(self.detection.is_some(), egui::Button::new(tr!("DXF  ·  pereți, planșee, țevi (AutoCAD, Revit)", "DXF  ·  walls, floors, pipes (AutoCAD, Revit)"))).clicked() {
+                            ui.close_menu();
+                            self.save_dxf();
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                for (on, name) in [(false, "Model 3D"), (true, tr!("Contururi", "Contours"))] {
+                    let sel = self.contours == on;
+                    let b = egui::Button::new(RichText::new(name).color(if sel { p.on_accent } else { p.text })).fill(if sel { p.accent } else { p.field });
+                    if ui.add(b).clicked() {
+                        self.contours = on;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let i = if self.dark { icon::SUN } else { icon::MOON };
+                    if ui.button(i).on_hover_text(tr!("Temă deschisă / închisă", "Light / dark theme")).clicked() {
+                        self.dark = !self.dark;
+                        self.set_theme(ctx);
+                    }
+                    let en = crate::i18n::english();
+                    if ui.button(if en { "EN" } else { "RO" }).on_hover_text(tr!("Limba: română / engleză", "Language: English / Romanian")).clicked() {
+                        crate::i18n::set_english(!en);
+                    }
+                });
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::none().fill(p.bar).inner_margin(egui::Margin::symmetric(14.0, 5.0))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if self.failed {
+                    ui.label(RichText::new(icon::WARNING).color(p.bad));
+                }
+                ui.label(RichText::new(&self.message).size(12.5).color(if self.failed { p.bad } else { p.dim }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(tr!("stânga: rotește   ·   dreapta: mută   ·   rotiță: zoom   ·   dublu clic: vezi tot", "left: rotate   ·   right: pan   ·   wheel: zoom   ·   double-click: fit all")).size(12.0).color(p.dim));
+                });
+            });
+        });
+    }
+
+    fn left(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        egui::SidePanel::left("left").exact_width(300.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
+            // the main button stays at the bottom, always in sight
+            egui::TopBottomPanel::bottom("go").frame(egui::Frame::none()).show_separator_line(false).show_inside(ui, |ui| {
+                ui.add_space(8.0);
+                if let Some(j) = &self.job {
+                    let (f, m) = j.state.lock().unwrap().clone();
+                    ui.label(RichText::new(m).color(p.dim));
+                    ui.add(egui::ProgressBar::new(f).desired_height(6.0).fill(p.accent));
+                    if ui.add_sized([ui.available_width(), 38.0], egui::Button::new(tr!(format!("{}  Oprește", icon::STOP), format!("{}  Stop", icon::STOP)))).clicked() {
+                        j.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    let ready = self.cloud.is_some();
+                    let label = if self.contours { tr!(format!("{}  Extrage conturul", icon::LINE_SEGMENTS), format!("{}  Extract contour", icon::LINE_SEGMENTS)) } else { tr!(format!("{}  Reconstruiește suprafața", icon::POLYGON), format!("{}  Reconstruct surface", icon::POLYGON)) };
+                    let text = RichText::new(label).font(bold(14.5)).color(if ready { p.on_accent } else { p.dim });
+                    let b = egui::Button::new(text).fill(if ready { p.accent } else { p.field });
+                    if ui.add_enabled_ui(ready, |ui| ui.add_sized([ui.available_width(), 42.0], b)).inner.clicked() {
+                        if self.contours {
+                            self.extract();
+                        } else {
+                            self.build();
+                        }
+                    }
+                }
+            });
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                title(ui, tr!("Scanare", "Scan"));
+                let mut gone = None;
+                for (i, f) in self.files.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::FILE).color(p.dim));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(icon::X).frame(false)).on_hover_text(tr!("Scoate din listă", "Remove from list")).clicked() {
+                                gone = Some(i);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                ui.add(egui::Label::new(name).truncate()).on_hover_text(f.display().to_string());
+                            });
+                        });
+                    });
+                }
+                if let Some(i) = gone {
+                    self.remove(i);
+                }
+                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Adaugă fișiere", icon::PLUS), format!("{}  Add files", icon::PLUS)))).clicked() {
+                    self.open();
+                }
+                if let Some(c) = &self.cloud {
+                    row(ui, &p, tr!("Puncte", "Points"), &thousands(c.total));
+                    if (c.points.len() as u64) < c.total {
+                        row(ui, &p, tr!("Folosite", "Used"), &thousands(c.points.len() as u64));
+                    }
+                    let d: [f32; 3] = std::array::from_fn(|k| c.max[k] - c.min[k]);
+                    row(ui, &p, tr!("Dimensiuni", "Size"), &format!("{:.1} × {:.1} × {:.1} m", d[0], d[1], d[2]));
+                    row(ui, &p, tr!("Culoare", "Colour"), if c.colourful { "RGB" } else if c.has_rgb { tr!("tonuri de gri", "greyscale") } else { tr!("fără", "none") });
+                }
+                gap(ui);
+                if self.contours {
+                    if let Some(c) = self.cloud.clone() {
+                        self.plan.ui_left(ui, &p, &c);
+                    }
+                    return;
+                }
+                title(ui, tr!("Reconstrucție", "Reconstruction"));
+                ui.label(RichText::new(tr!("Calitate", "Quality")).color(p.dim));
+                segments(ui, &p, &mut self.params.quality, &[(Quality::Fast, tr!("Rapid", "Fast")), (Quality::Normal, "Normal"), (Quality::Fine, tr!("Detaliat", "Detailed"))]);
+                ui.label(RichText::new(tr!("Tip de suprafață", "Surface type")).color(p.dim));
+                segments(ui, &p, &mut self.params.surface, &[(Surface::Open, tr!("După puncte", "Follow points")), (Surface::Closed, tr!("Solid închis", "Closed solid"))]);
+                let what = match self.params.surface {
+                    Surface::Open => tr!("Fidel scanării. Rămâne deschis unde nu sunt puncte.", "Faithful to the scan. Stays open where there are no points."),
+                    Surface::Closed => tr!("Închide golurile într-un volum. Mai puține detalii.", "Closes the gaps into one volume. Less detail."),
+                };
+                ui.label(RichText::new(what).size(12.0).color(p.dim));
+                ui.add_space(4.0);
+                ui.collapsing(tr!("Setări avansate", "Advanced settings"), |ui| {
+                    ui.checkbox(&mut self.auto_cell, tr!("Densitate automată", "Automatic density"));
+                    ui.add_enabled_ui(!self.auto_cell, |ui| {
+                        let mut cm = if self.params.cell > 0.0 { self.params.cell * 100.0 } else { 5.0 };
+                        slider(ui, &p, tr!("Distanța între puncte", "Point spacing"), egui::Slider::new(&mut cm, 0.5..=50.0).logarithmic(true).suffix(" cm").max_decimals(1));
+                        self.params.cell = cm / 100.0;
+                    });
+                    slider(ui, &p, tr!("Netezire", "Smoothing"), egui::Slider::new(&mut self.params.smooth, 0..=10));
+                    slider(ui, &p, tr!("Umple goluri mici", "Fill small holes"), egui::Slider::new(&mut self.params.fill, 0..=200).suffix(tr!(" muchii", " edges")));
+                });
+                gap(ui);
+                title(ui, tr!("Obiecte", "Objects"));
+                ui.label(RichText::new(tr!("Pereți, planșee, acoperișuri și țevi, recunoscute în scanare.", "Walls, floors, roofs and pipes recognised in the scan.")).size(12.0).color(p.dim));
+                let busy = self.job.is_some();
+                if ui.add_enabled_ui(self.cloud.is_some() && !busy, |ui| ui.add_sized([ui.available_width(), 32.0], egui::Button::new(tr!(format!("{}  Detectează obiecte", icon::CUBE_FOCUS), format!("{}  Detect objects", icon::CUBE_FOCUS))))).inner.clicked() {
+                    self.find();
+                }
+                let mut removed = None;
+                if let Some(d) = &self.detection {
+                    for k in Kind::ALL {
+                        let n = d.objects.iter().filter(|o| o.kind == k).count();
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.export_kinds[k as usize], "").on_hover_text(tr!("Intră în DXF", "Goes into the DXF"));
+                            let c = kind_color(k);
+                            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(r, 2.0, c);
+                            ui.label(format!("{}  ·  {n}", k.name()));
+                        });
+                    }
+                    ui.collapsing(tr!("Lista obiectelor", "Object list"), |ui| {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            for (i, o) in d.objects.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                    ui.painter().rect_filled(r, 2.0, kind_color(o.kind));
+                                    ui.label(RichText::new(o.describe()).size(12.5));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.add(egui::Button::new(icon::X).frame(false)).on_hover_text(tr!("Șterge obiectul", "Delete the object")).clicked() {
+                                            removed = Some(i);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    });
+                }
+                if let (Some(i), Some(d)) = (removed, &mut self.detection) {
+                    d.remove(i);
+                    self.shown_found = false;
+                }
+                if let Some(m) = &self.mesh {
+                    gap(ui);
+                    title(ui, tr!("Rezultat", "Result"));
+                    row(ui, &p, tr!("Triunghiuri", "Triangles"), &thousands(m.faces.len() as u64));
+                    row(ui, &p, tr!("Vârfuri", "Vertices"), &thousands(m.vertices.len() as u64));
+                    row(ui, &p, tr!("Detaliu", "Detail"), &format!("{:.1} cm", self.info.0 * 100.0));
+                    row(ui, &p, tr!("Timp", "Time"), &format!("{:.1} s", self.info.1));
+                }
+            });
+        });
+    }
+
+    fn right(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        egui::SidePanel::right("right").exact_width(250.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.contours {
+                    if self.plan.ui_right(ui, &p) && self.job.is_none() {
+                        self.save_contours();
+                    }
+                    return;
+                }
+                title(ui, tr!("Straturi", "Layers"));
+                let s = &mut self.scene;
+                ui.checkbox(&mut s.points, tr!("Nor de puncte", "Point cloud"));
+                ui.add_enabled_ui(self.mesh.is_some(), |ui| {
+                    ui.checkbox(&mut s.mesh, tr!("Suprafață", "Surface"));
+                    ui.add_enabled(s.mesh, egui::Checkbox::new(&mut s.wire, tr!("Muchiile triunghiurilor", "Triangle edges")));
+                });
+                ui.checkbox(&mut s.grid, tr!("Grilă la sol", "Ground grid"));
+                ui.add_enabled(self.detection.is_some(), egui::Checkbox::new(&mut self.want_found, tr!("Obiecte detectate", "Detected objects")));
+                gap(ui);
+                title(ui, tr!("Culoare", "Colour"));
+                let rgb = self.cloud.as_ref().is_some_and(|c| c.has_rgb);
+                for (c, name) in [(Color::Rgb, tr!("Din scanare (RGB)", "From the scan (RGB)")), (Color::Height, tr!("Înălțime", "Height")), (Color::Intensity, tr!("Intensitate", "Intensity")), (Color::Class, tr!("Clasificare", "Classification")), (Color::Plain, tr!("Uniformă", "Uniform"))] {
+                    ui.add_enabled_ui(c != Color::Rgb || rgb, |ui| ui.radio_value(&mut s.color, c, name));
+                }
+                gap(ui);
+                title(ui, tr!("Aspect", "Appearance"));
+                slider(ui, &p, tr!("Mărimea punctelor", "Point size"), egui::Slider::new(&mut s.point_size, 1.0..=8.0).max_decimals(1));
+                let mut share = s.share * 100.0;
+                slider(ui, &p, tr!("Puncte desenate", "Points drawn"), egui::Slider::new(&mut share, 2.0..=100.0).suffix(" %").max_decimals(0));
+                s.share = share / 100.0;
+                slider(ui, &p, tr!("Relief", "Relief"), egui::Slider::new(&mut s.relief, 0.0..=2.0).max_decimals(1));
+                gap(ui);
+                title(ui, tr!("Secțiune orizontală", "Horizontal section"));
+                let (lo, hi) = (s.min[2], s.max[2]);
+                if ui.checkbox(&mut self.cutting, tr!("Taie pe înălțime", "Cut by height")).changed() {
+                    s.cut = if self.cutting { [lo, hi] } else { [f32::MIN, f32::MAX] };
+                }
+                if self.cutting {
+                    let z0 = self.cloud.as_ref().map_or(0.0, |c| c.origin[2]) as f32;
+                    let [mut a, mut b] = s.cut.map(|v| v + z0);
+                    slider(ui, &p, tr!("De la", "From"), egui::Slider::new(&mut a, lo + z0..=hi + z0).suffix(" m").max_decimals(2));
+                    slider(ui, &p, tr!("Până la", "To"), egui::Slider::new(&mut b, lo + z0..=hi + z0).suffix(" m").max_decimals(2));
+                    s.cut = [a.min(b) - z0, b - z0];
+                }
+            });
+        });
+    }
+
+    fn view(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+            if self.cloud.is_none() {
+                return self.empty(ui, rect, &p);
+            }
+            if self.contours {
+                // the contour window takes the whole area itself
+                let c = self.cloud.clone().unwrap();
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| self.plan.ui_view(ui, &p, &c));
+                return;
+            }
+            // ---- camera
+            let s = &mut self.scene;
+            let d = r.drag_delta();
+            if r.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+                s.cam.yaw -= d.x * 0.008;
+                s.cam.pitch = (s.cam.pitch + d.y * 0.008).clamp(-1.55, 1.55);
+            } else if r.dragged() {
+                let [right, up, _] = s.cam.axes();
+                let k = s.cam.pixel(rect.height());
+                s.cam.target += (up * d.y - right * d.x) * k;
+            }
+            if r.hovered() {
+                let size = (0..3).map(|k| s.max[k] - s.min[k]).fold(0.01, f32::max);
+                let zoom = ui.input(|i| i.smooth_scroll_delta.y);
+                s.cam.dist = (s.cam.dist * (-zoom * 0.0022).exp()).clamp(size * 0.002, size * 12.0);
+            }
+            if r.double_clicked() {
+                s.cam.fit(self.core[0], self.core[1]);
+            }
+            // ---- 3D
+            let (renderer, scene) = (self.renderer.clone(), s.clone());
+            ui.painter().add(egui::PaintCallback {
+                rect,
+                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                    let v = info.viewport_in_pixels();
+                    renderer.lock().unwrap().paint(painter, [v.left_px, v.from_bottom_px, v.width_px, v.height_px], &scene);
+                })),
+            });
+            self.overlay(ui, rect, &p);
+        });
+    }
+
+    /// The start screen.
+    fn empty(&mut self, ui: &mut egui::Ui, rect: egui::Rect, p: &Palette) {
+        ui.painter().rect_filled(rect, 0.0, if p.dark { p.bar } else { p.field });
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), vec2(420.0, 230.0))), |ui| {
+            ui.vertical_centered(|ui| {
+                if self.job.is_some() {
+                    ui.add_space(60.0);
+                    ui.add(egui::Spinner::new().size(34.0).color(p.accent));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(tr!("Se încarcă scanarea…", "Loading the scan…")).size(16.0));
+                    return;
+                }
+                ui.label(RichText::new(icon::CUBE_FOCUS).size(64.0).color(p.accent));
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr!("Trage aici o scanare LAS, LAZ sau E57", "Drop a LAS, LAZ or E57 scan here")).font(bold(18.0)));
+                ui.label(RichText::new(tr!("sau mai multe fișiere ale aceluiași obiect", "or several files of the same object")).color(p.dim));
+                ui.add_space(10.0);
+                let b = egui::Button::new(RichText::new(tr!(format!("{}  Alege fișiere", icon::FOLDER_OPEN), format!("{}  Choose files", icon::FOLDER_OPEN))).color(p.on_accent)).fill(p.accent);
+                if ui.add_sized([180.0, 38.0], b).clicked() {
+                    self.open();
+                }
+            });
+        });
+    }
+
+    /// View buttons, axes, scale and height legend over the 3D view.
+    fn overlay(&mut self, ui: &mut egui::Ui, rect: egui::Rect, p: &Palette) {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+        let cam = &mut self.scene.cam;
+        let mut y = rect.top() + 14.0;
+        let mut button = |glyph: &str, tip: &str, on: bool, extra: f32| {
+            let r = egui::Rect::from_min_size(pos2(rect.right() - 48.0, y), vec2(34.0, 34.0));
+            y += 38.0 + extra;
+            let res = ui.interact(r, ui.id().with(tip), Sense::click()).on_hover_text(tip);
+            let fill = if on { p.accent } else if res.hovered() { p.line } else { p.panel };
+            ui.painter().rect(r, 6.0, fill, Stroke::new(1.0_f32, p.line));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), if on { p.on_accent } else { p.text });
+            res.clicked()
+        };
+        if button(icon::CORNERS_OUT, tr!("Vezi tot (F)", "Fit all (F)"), false, 8.0) {
+            cam.fit(self.core[0], self.core[1]);
+        }
+        for (glyph, tip, yaw, pitch) in [
+            (icon::CUBE, tr!("Izometric", "Isometric"), -FRAC_PI_4, 0.6),
+            (icon::ARROW_LINE_DOWN, tr!("De sus (T)", "Top (T)"), 0.0, 1.55),
+            (icon::ARROW_LINE_UP, tr!("Din față", "Front"), 0.0, 0.0),
+            (icon::ARROW_LINE_LEFT, tr!("Din dreapta", "Right"), FRAC_PI_2, 0.0),
+        ] {
+            if button(glyph, tip, false, if tip == tr!("Din dreapta", "Right") { 8.0 } else { 0.0 }) {
+                (cam.yaw, cam.pitch) = (yaw, pitch);
+            }
+        }
+        if button(icon::PERSPECTIVE, tr!("Vedere în perspectivă", "Perspective view"), !cam.ortho, 0.0) {
+            cam.ortho = !cam.ortho;
+        }
+
+        let paint = ui.painter();
+        // axes
+        let [right, up, back] = cam.axes();
+        let c = pos2(rect.left() + 46.0, rect.bottom() - 46.0);
+        let mut axes = [(0, "X", 0xE5584F), (1, "Y", 0x5DB85A), (2, "Z", 0x4C8DE8)];
+        axes.sort_by(|a, b| back[a.0].total_cmp(&back[b.0]));
+        for (k, name, rgb) in axes {
+            let col = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+            let e = c + vec2(right[k], -up[k]) * 28.0;
+            paint.line_segment([c, e], Stroke::new(2.0_f32, col));
+            paint.circle_filled(e, 7.5, col);
+            paint.text(e, Align2::CENTER_CENTER, name, bold(10.5), Color32::WHITE);
+        }
+        // scale
+        let px = cam.pixel(rect.height());
+        let len = nice(px * 70.0);
+        let w = len / px;
+        let (x1, yb) = (rect.right() - 20.0, rect.bottom() - 18.0);
+        let st = Stroke::new(1.5_f32, p.text);
+        let back = egui::Rect::from_min_max(pos2(x1 - w - 10.0, yb - 25.0), pos2(x1 + 10.0, yb + 9.0));
+        paint.rect_filled(back, 6.0, p.panel.gamma_multiply(0.85));
+        paint.line_segment([pos2(x1 - w, yb), pos2(x1, yb)], st);
+        for x in [x1 - w, x1] {
+            paint.line_segment([pos2(x, yb - 4.0), pos2(x, yb + 4.0)], st);
+        }
+        let txt = if len >= 1.0 { format!("{len:.0} m") } else { format!("{:.0} cm", len * 100.0) };
+        paint.text(pos2(x1 - w * 0.5, yb - 5.0), Align2::CENTER_BOTTOM, txt, FontId::proportional(12.0), p.text);
+        // height legend
+        if self.scene.color == Color::Height {
+            let bar = egui::Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() + 18.0), vec2(12.0, 160.0));
+            for i in 0..80 {
+                let [r, g, b] = turbo(0.94 - 0.88 * i as f32 / 79.0);
+                let top = bar.top() + i as f32 * 2.0;
+                paint.rect_filled(egui::Rect::from_min_size(pos2(bar.left(), top), vec2(12.0, 2.5)), 0.0, Color32::from_rgb(r, g, b));
+            }
+            let z0 = self.cloud.as_ref().map_or(0.0, |c| c.origin[2]);
+            for (t, z) in [(0.0, self.scene.heights[1]), (0.5, (self.scene.heights[0] + self.scene.heights[1]) * 0.5), (1.0, self.scene.heights[0])] {
+                paint.text(pos2(bar.right() + 7.0, bar.top() + t * 160.0), Align2::LEFT_CENTER, format!("{:.1} m", z as f64 + z0), FontId::proportional(12.0), p.text);
+            }
+        }
+    }
+
+    /// Tests: a picture of the window (PPM) when nothing is running any more.
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some((path, frames)) = &mut self.shot else { return };
+        let image = ctx.input(|i| i.raw.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+        if let Some(img) = image {
+            let mut out = format!("P6 {} {} 255\n", img.size[0], img.size[1]).into_bytes();
+            out.extend(img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]));
+            let _ = std::fs::write(path, out);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        *frames = if self.job.is_some() { 0 } else { *frames + 1 };
+        if *frames == 30 {
+            let set = |n: &str| std::env::var(n).ok();
+            if let Some(z) = set("POINTLOOM_ZOOM").and_then(|z| z.parse::<f32>().ok()) {
+                self.scene.cam.dist /= z;
+            }
+            self.scene.wire |= set("POINTLOOM_WIRE").is_some();
+            match set("POINTLOOM_COLOR").as_deref() {
+                Some("height") => self.scene.color = Color::Height,
+                Some("plain") => self.scene.color = Color::Plain,
+                _ => {}
+            }
+        }
+        if *frames == 60 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll();
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        self.add(dropped);
+        let (open, save, fit, top) =
+            ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::O), i.modifiers.command && i.key_pressed(Key::S), i.key_pressed(Key::F), i.key_pressed(Key::T)));
+        if open {
+            self.open();
+        }
+        if save && self.job.is_none() {
+            self.save("obj");
+        }
+        if fit {
+            self.scene.cam.fit(self.core[0], self.core[1]);
+        }
+        if top {
+            (self.scene.cam.yaw, self.scene.cam.pitch) = (0.0, 1.55);
+        }
+        self.top_bar(ctx);
+        self.status_bar(ctx);
+        self.left(ctx);
+        self.right(ctx);
+        self.sync_view();
+        self.view(ctx);
+        self.screenshot(ctx);
+    }
+}
+
+// ---------------------------------------------------------------- small widgets
+fn kind_color(k: Kind) -> Color32 {
+    let [r, g, b] = [[222, 102, 82], [69, 140, 217], [84, 158, 77], [247, 163, 36]][k as usize];
+    Color32::from_rgb(r, g, b)
+}
+fn panel(p: &Palette) -> egui::Frame {
+    egui::Frame::none().fill(p.panel).inner_margin(egui::Margin::same(16.0))
+}
+fn title(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).font(bold(14.5)));
+    ui.add_space(1.0);
+}
+fn gap(ui: &mut egui::Ui) {
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+}
+fn row(ui: &mut egui::Ui, p: &Palette, name: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).color(p.dim));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(value));
+    });
+}
+fn slider(ui: &mut egui::Ui, p: &Palette, name: &str, s: egui::Slider<'_>) {
+    ui.label(RichText::new(name).size(12.5).color(p.dim));
+    ui.spacing_mut().slider_width = (ui.available_width() - 86.0).max(60.0);
+    ui.add(s);
+}
+/// One choice out of a few, side by side.
+fn segments<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, all: &[(T, &str)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let w = (ui.available_width() - 4.0 * (all.len() - 1) as f32) / all.len() as f32;
+        for (v, name) in all {
+            let on = *value == *v;
+            let b = egui::Button::new(RichText::new(*name).color(if on { p.on_accent } else { p.text })).fill(if on { p.accent } else { p.field });
+            if ui.add_sized([w, 30.0], b).clicked() {
+                *value = *v;
+            }
+        }
+    });
+}
+/// 4199714 -> "4 199 714"
+pub(super) fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    out
+}
