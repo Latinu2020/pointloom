@@ -11,6 +11,8 @@
 #   IN[1]  optional [x, y, z] in METRES: where the file's base point lands in Revit's internal coordinates. Default [0,0,0].
 #          The file holds metres from its base point (the scan origin, survey coordinates, written in its header),
 #          so link the point cloud in Revit so that the same survey point sits at this position.
+#          Or give the text "survey": the model is then placed by the project's shared (survey) coordinates, which needs
+#          a project with coordinates acquired (Manage > Coordinates), and a project north that is not rotated.
 #   IN[2]  optional pipe type name        IN[3] optional piping system type name        IN[4] optional level name
 # OUTPUT: OUT = a short report: what was created, and what could not be (with the reason).
 import clr
@@ -68,6 +70,17 @@ def parse(text):
         except (IndexError, ValueError, KeyError) as e:
             raise ValueError("line %d: %s" % (n, e))
     return out
+def survey_shift(base, east_north_elev_ft, angle):
+    """Where the file's base point (survey metres) lies relative to Revit's internal origin, in metres, when the project
+    has shared coordinates: survey minus the survey position of the internal origin. ValueError when it cannot be
+    right: a rotated project north (not applied here) or an origin so far off that the project has no shared coordinates."""
+    if abs(angle) > 1e-9:
+        raise ValueError("the project north is rotated %.2f degrees: not applied; use IN[1] = [x, y, z] instead" % math.degrees(angle))
+    shift = [base[i] - east_north_elev_ft[i] * 0.3048 for i in range(3)]
+    if max(abs(v) for v in shift) > 50000.0:
+        raise ValueError("the project has no shared coordinates (the survey point is at 0): the model would land %.0f km away. "
+                         "Acquire coordinates from the linked point cloud first, or use IN[1] = [x, y, z]" % (max(abs(v) for v in shift) / 1000.0))
+    return shift
 # --- parse end ---
 
 
@@ -174,7 +187,8 @@ def section_angle(a, b, xdir, vertical):
 
 
 path = str(IN[0])   # the File Path node gives a path object
-shift = list(IN[1]) if len(IN) > 1 and IN[1] else [0.0, 0.0, 0.0]
+use_survey = len(IN) > 1 and isinstance(IN[1], str) and IN[1].strip().lower() == "survey"
+shift = list(IN[1]) if len(IN) > 1 and IN[1] and not use_survey else [0.0, 0.0, 0.0]
 type_name = IN[2] if len(IN) > 2 else None
 system_name = IN[3] if len(IN) > 3 else None
 level_name = IN[4] if len(IN) > 4 else None
@@ -185,6 +199,10 @@ try:
     with io.open(path, "r", encoding="utf-8") as f:
         model = parse(f.read())
     report.append("base point (survey, m): %s" % model["base"])
+    if use_survey:
+        pos = doc.ActiveProjectLocation.GetProjectPosition(XYZ.Zero)
+        shift = survey_shift(model["base"], [pos.EastWest, pos.NorthSouth, pos.Elevation], pos.Angle)
+        report.append("placed by the project's shared coordinates, shift (m): %s" % shift)
 
     pipe_type, e1 = pick(PipeType, type_name, "pipe type")
     system, e2 = pick(PipingSystemType, system_name, "piping system type")

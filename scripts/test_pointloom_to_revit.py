@@ -1,9 +1,11 @@
 # Checks the file reader of pointloom_to_revit.py without Revit: python scripts/test_pointloom_to_revit.py [file.revit.txt]
 import sys, os
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pointloom_to_revit.py"), encoding="utf-8").read()
-ns = {}
+import math
+ns = {"math": math}
 exec(src.split("# --- parse start")[1].split("# --- parse end")[0].split("\n", 1)[1], ns)
 parse = ns["parse"]
+survey_shift = ns["survey_shift"]
 
 sample = "\n".join([
     "pointloom-revit\t1", "base\t436000.000\t919000.000\t12.000",
@@ -21,6 +23,15 @@ for bad in ("nothing", "pointloom-revit\t1\npipe\t0\tDN200", "pointloom-revit\t1
     try:
         parse(bad)
         raise SystemExit("should have failed: %r" % bad)
+    except ValueError:
+        pass
+# the internal origin sits at survey (435990, 918990, 10) m = (1430512.6, 3015157.5, 32.8) ft: the base is 10, 10, 2 m from it
+sh = survey_shift([436000.0, 919000.0, 12.0], [435990.0 / 0.3048, 918990.0 / 0.3048, 10.0 / 0.3048], 0.0)
+assert all(abs(a - b) < 1e-6 for a, b in zip(sh, [10.0, 10.0, 2.0])), sh
+for args in (([436000.0, 919000.0, 12.0], [0.0, 0.0, 0.0], 0.0), ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.3)):
+    try:
+        survey_shift(*args)
+        raise SystemExit("should have failed: %r" % (args,))
     except ValueError:
         pass
 if len(sys.argv) > 1:
