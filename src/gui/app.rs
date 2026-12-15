@@ -12,6 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// A stage of the chained extraction.
+/// What a plain left drag does in the 3D view.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Orbit,
+    Pan,
+    /// a selection window over the modelled elements (Modelling only)
+    Select,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Pipes,
@@ -67,8 +76,10 @@ pub struct App {
     chain_from: Option<usize>,
     /// where a selection window (Shift + drag, or the window tool, in Modelling) was started
     window: Option<(egui::Pos2, egui::Pos2)>,
-    /// the window tool is on: a plain left drag draws the window instead of turning the view
-    window_tool: bool,
+    /// what a left drag does in the 3D view
+    tool: Tool,
+    /// the side panels are hidden: all the room goes to the 3D view
+    focus_mode: bool,
     /// the work saved by itself the last time this scan was open, and how many elements it has: taken back only on request
     restorable: Option<(String, usize)>,
     /// when the work was last saved by itself, and what was written
@@ -135,7 +146,8 @@ impl App {
             slabs_pending: false,
             restorable: None,
             window: None,
-            window_tool: false,
+            tool: Tool::Orbit,
+            focus_mode: false,
             chain: Vec::new(),
             chain_from: None,
             autosaved: (0.0, String::new()),
@@ -755,13 +767,16 @@ impl App {
                 }
                 ui.label(RichText::new(&self.message).size(12.5).color(if self.failed { p.bad } else { p.dim }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(if self.window_tool { tr!("fereastră: trage un dreptunghi peste elemente   ·   dreapta: mută   ·   rotiță: zoom", "window: drag a rectangle over elements   ·   right: pan   ·   wheel: zoom") } else { tr!("stânga: rotește   ·   dreapta: mută   ·   rotiță: zoom   ·   dublu clic: vezi tot", "left: rotate   ·   right: pan   ·   wheel: zoom   ·   double-click: fit all") }).size(12.0).color(p.dim));
+                    ui.label(RichText::new(if self.tool == Tool::Select { tr!("fereastră: trage un dreptunghi peste elemente   ·   dreapta: mută   ·   rotiță: zoom", "window: drag a rectangle over elements   ·   right: pan   ·   wheel: zoom") } else if self.tool == Tool::Pan { tr!("stânga sau dreapta: mută   ·   rotiță: zoom   ·   O: rotire   ·   H: ascunde panourile", "left or right: pan   ·   wheel: zoom   ·   O: orbit   ·   H: hide the panels") } else { tr!("stânga: rotește   ·   dreapta: mută   ·   rotiță: zoom   ·   dublu clic: vezi tot   ·   H: ascunde panourile", "left: rotate   ·   right: pan   ·   wheel: zoom   ·   double-click: fit all   ·   H: hide the panels") }).size(12.0).color(p.dim));
                 });
             });
         });
     }
 
     fn left(&mut self, ctx: &egui::Context) {
+        if self.focus_mode && self.cloud.is_some() {
+            return;
+        }
         let p = self.pal();
         egui::SidePanel::left("left").exact_width(300.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
             // the main button stays at the bottom, always in sight
@@ -965,6 +980,9 @@ impl App {
     }
 
     fn right(&mut self, ctx: &egui::Context) {
+        if self.focus_mode && self.cloud.is_some() {
+            return;
+        }
         let p = self.pal();
         egui::SidePanel::right("right").exact_width(250.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1059,7 +1077,7 @@ impl App {
             }
             // a window to pick several modelled elements: Shift and drag with the left button
             if self.modelling && !held {
-                if r.drag_started_by(egui::PointerButton::Primary) && (self.window_tool || ui.input(|i| i.modifiers.shift)) {
+                if r.drag_started_by(egui::PointerButton::Primary) && (self.tool == Tool::Select || ui.input(|i| i.modifiers.shift)) {
                     self.window = ui.input(|i| i.pointer.press_origin()).map(|a| (a, a));
                 }
                 // the far corner follows the pointer; the last one seen is used when the button is let go
@@ -1083,10 +1101,12 @@ impl App {
             }
             // ---- camera
             let windowing = self.window.is_some();
+            // the Select tool only exists in Modelling
+            let tool = if self.tool == Tool::Select && !self.modelling { Tool::Orbit } else { self.tool };
             let s = &mut self.scene;
             let d = if held { egui::Vec2::ZERO } else { r.drag_delta() };
-            if held || windowing {
-            } else if r.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+            if held || windowing || (tool == Tool::Select && r.dragged_by(egui::PointerButton::Primary)) {
+            } else if r.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) && tool == Tool::Orbit {
                 s.cam.yaw -= d.x * 0.008;
                 s.cam.pitch = (s.cam.pitch + d.y * 0.008).clamp(-1.55, 1.55);
             } else if r.dragged() {
@@ -1212,8 +1232,27 @@ impl App {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), if on { p.on_accent } else { p.text });
             res.clicked()
         };
-        if button(icon::CORNERS_OUT, tr!("Vezi tot (F)", "Fit all (F)"), false, 8.0) {
+        if button(icon::CORNERS_OUT, tr!("Vezi tot (F)", "Fit all (F)"), false, 0.0) {
             cam.fit(self.core[0], self.core[1]);
+        }
+        // what a left drag does: turn the view, move it, or (Modelling) draw a selection window
+        let tool = if self.tool == Tool::Select && !self.modelling { Tool::Orbit } else { self.tool };
+        if button(icon::ARROWS_CLOCKWISE, tr!("Rotire: trage cu stânga ca să rotești vederea (O)", "Orbit: drag with the left button to turn the view (O)"), tool == Tool::Orbit, 0.0) {
+            self.tool = Tool::Orbit;
+        }
+        if button(icon::HAND, tr!("Mutare: trage cu stânga ca să muți vederea (P) · și cu clic dreapta", "Pan: drag with the left button to move the view (P) · also with the right button"), tool == Tool::Pan, 0.0) {
+            self.tool = Tool::Pan;
+        }
+        if self.modelling && button(icon::SELECTION, tr!("Fereastră: trage un dreptunghi peste elementele modelate (W) · și Shift + trage", "Window: drag a rectangle over the modelled elements (W) · also Shift + drag"), tool == Tool::Select, 0.0) {
+            self.tool = Tool::Select;
+        }
+        if self.modelling && button(icon::CROSSHAIR, tr!("Vezi elementul ales (Z)", "Zoom to the picked element (Z)"), false, 0.0) {
+            if let Some((lo, hi)) = self.model.selected_bounds() {
+                cam.fit(lo, hi);
+            }
+        }
+        if button(icon::SIDEBAR_SIMPLE, tr!("Ascunde panourile ca vederea 3D să aibă tot spațiul (H)", "Hide the panels so the 3D view has all the room (H)"), self.focus_mode, 8.0) {
+            self.focus_mode = !self.focus_mode;
         }
         for (glyph, tip, yaw, pitch) in [
             (icon::CUBE, tr!("Izometric", "Isometric"), -FRAC_PI_4, 0.6),
@@ -1227,9 +1266,6 @@ impl App {
         }
         if button(icon::PERSPECTIVE, tr!("Vedere în perspectivă", "Perspective view"), !cam.ortho, 0.0) {
             cam.ortho = !cam.ortho;
-        }
-        if self.modelling && button(icon::SELECTION, tr!("Selectare cu fereastră: trage un dreptunghi peste elementele modelate (și Shift + trage)", "Window select: drag a rectangle over the modelled elements (also Shift + drag)"), self.window_tool, 0.0) {
-            self.window_tool = !self.window_tool;
         }
         if button(icon::CUBE_TRANSPARENT, tr!("Section box: lucrezi doar în cutie (în jurul elementului selectat, dacă e unul)", "Section box: work only inside the box (around the selected element, if any)"), self.sbox.on, 0.0) {
             let (lo, hi) = match self.model.selected_bounds().filter(|_| self.modelling) {
@@ -1311,6 +1347,7 @@ impl App {
                 self.scene.cam.dist /= z;
             }
             self.scene.wire |= set("POINTLOOM_WIRE").is_some();
+            self.focus_mode |= set("POINTLOOM_FOCUS").is_some();
             match set("POINTLOOM_COLOR").as_deref() {
                 Some("height") => self.scene.color = Color::Height,
                 Some("plain") => self.scene.color = Color::Plain,
@@ -1339,6 +1376,28 @@ impl eframe::App for App {
         self.add(dropped);
         let (open, save, fit, top) =
             ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::O), i.modifiers.command && i.key_pressed(Key::S), i.key_pressed(Key::F), i.key_pressed(Key::T)));
+        // one-letter keys for the 3D view, when no field is being typed in
+        if self.cloud.is_some() && ctx.memory(|m| m.focused().is_none()) {
+            let plain = ctx.input(|i| !i.modifiers.command && !i.modifiers.alt);
+            let key = |k: Key| plain && ctx.input(|i| i.key_pressed(k));
+            if key(Key::O) {
+                self.tool = Tool::Orbit;
+            }
+            if key(Key::P) {
+                self.tool = Tool::Pan;
+            }
+            if key(Key::W) && self.modelling {
+                self.tool = Tool::Select;
+            }
+            if key(Key::H) {
+                self.focus_mode = !self.focus_mode;
+            }
+            if key(Key::Z) && self.modelling {
+                if let Some((lo, hi)) = self.model.selected_bounds() {
+                    self.scene.cam.fit(lo, hi);
+                }
+            }
+        }
         if open {
             self.open();
         }
