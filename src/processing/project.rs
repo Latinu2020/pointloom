@@ -29,6 +29,10 @@ pub fn save(p: &Project, origin: [f64; 3]) -> String {
     for m in &p.members {
         let role = ROLES.iter().find(|r| r.0 == m.role).map_or("beam", |r| r.1);
         out += &format!("member\t{role}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", item(&m.item), at(m.start), dir(m.axis), dir(m.xdir), m.length, m.rms, m.covered);
+        // a slab's outline follows its member line
+        if !m.outline.is_empty() {
+            out += &format!("outline\t{}\n", m.outline.iter().map(|q| format!("{}\t{}", q[0], q[1])).collect::<Vec<_>>().join("\t"));
+        }
     }
     for f in &p.fittings {
         out += &match f {
@@ -80,7 +84,14 @@ pub fn load(text: &str, origin: [f64; 3]) -> Result<Project, String> {
                     let role = ROLES.iter().find(|r| r.1 == role)?.0;
                     let item = c.item()?;
                     let (start, axis, xdir) = (c.p3(o)?, c.p3(z)?, c.p3(z)?);
-                    p.members.push(Member { role, item, start, axis, xdir, length: c.num()?, rms: c.num()?, covered: c.num()? });
+                    p.members.push(Member { role, item, start, axis, xdir, length: c.num()?, rms: c.num()?, covered: c.num()?, outline: Vec::new() });
+                }
+                "outline" => {
+                    let mut v = Vec::new();
+                    while let Some(t) = c.num() {
+                        v.push([t, c.num()?]);
+                    }
+                    p.members.last_mut()?.outline = v;
                 }
                 "elbow" => {
                     let item = c.item()?;
@@ -121,7 +132,7 @@ mod tests {
     fn a_project_reads_back_as_it_was_written() {
         let pipe = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
         let hea = Family::Hea.items().into_iter().find(|i| i.name == "HEA 140").unwrap();
-        let m = Member { role: Role::Column, item: hea, start: [1.5, -2.25, 3.0], axis: [0.0, 0.0, 1.0], xdir: [0.6, 0.8, 0.0], length: 3.2, rms: 0.004, covered: 0.6 };
+        let m = Member { role: Role::Column, item: hea, start: [1.5, -2.25, 3.0], axis: [0.0, 0.0, 1.0], xdir: [0.6, 0.8, 0.0], length: 3.2, rms: 0.004, covered: 0.6, outline: vec![[0.0, -1.0], [2.0, -1.0], [2.0, 0.5], [0.0, 0.5]] };
         let elbow = Fitting::Elbow { item: pipe.clone(), start: [1.0, 2.0, 3.0], dir: [1.0, 0.0, 0.0], centre: [1.0, 2.3, 3.0], normal: [0.0, 0.0, 1.0], angle: 1.25 };
         let tee = Fitting::Tee { run: pipe.clone(), branch: pipe, at: [4.0, 5.0, 6.0], run_dir: [0.0, 1.0, 0.0], branch_dir: [1.0, 0.0, 0.0], reach: 0.22 };
         let p = Project { files: vec![PathBuf::from("C:/scans/a b.e57")], members: vec![m], fittings: vec![elbow, tee] };
@@ -132,6 +143,7 @@ mod tests {
         let r = &q.members[0];
         assert_eq!((r.role, r.item.name.as_str(), r.item.sec.row()), (Role::Column, "HEA 140", p.members[0].item.sec.row()));
         assert!((r.start[0] - 0.5).abs() < 1e-9 && (r.start[1] + 1.25).abs() < 1e-9 && (r.length - 3.2).abs() < 1e-12);
+        assert_eq!(r.outline, p.members[0].outline);
         assert!(matches!(q.fittings[0], Fitting::Elbow { centre, angle, .. } if (centre[1] - 3.3).abs() < 1e-9 && angle == 1.25));
         assert!(matches!(q.fittings[1], Fitting::Tee { at, reach, .. } if (at[0] - 3.0).abs() < 1e-9 && reach == 0.22));
         assert!(load("not a project", [0.0; 3]).is_err());

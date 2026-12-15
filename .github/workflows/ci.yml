@@ -1,0 +1,43 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+      - name: Check the Revit script reader
+        run: python scripts/test_pointloom_to_revit.py
+
+  release:
+    # a tag v<version> builds the zip and attaches it to the release (created if missing)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Zip
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          Copy-Item target/release/pointloom.exe, scripts/pointloom_to_revit.py .
+          Compress-Archive -Path pointloom.exe, pointloom_to_revit.py -DestinationPath "Pointloom-$v-windows-x64.zip"
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $f = Get-ChildItem Pointloom-*-windows-x64.zip
+          gh release view "${{ github.ref_name }}" 2>$null
+          if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" --generate-notes }
+          gh release upload "${{ github.ref_name }}" $f.FullName --clobber

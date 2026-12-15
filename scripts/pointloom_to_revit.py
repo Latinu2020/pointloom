@@ -63,6 +63,12 @@ def parse(text):
             elif k == "slab":
                 out["slabs"].append({"name": r[2], "thick": float(r[3]),
                                      "corners": [[float(v) for v in r[4 + 3 * j:7 + 3 * j]] for j in range(4)]})
+            elif k == "loop":
+                # the outline of the slab before it: x y z of each corner, in metres
+                v = [float(x) for x in r[2:]]
+                if len(v) % 3 or len(v) < 9:
+                    raise ValueError("a slab outline needs 3 or more points")
+                out["slabs"][-1]["loop"] = [v[j:j + 3] for j in range(0, len(v), 3)]
             elif k == "xdir":
                 out["frames"][int(r[1])]["xdir"] = [float(v) for v in r[2:5]]
             else:
@@ -99,6 +105,12 @@ def pick(collector_class, name, label):
             if e.Name == name:
                 return e, None
         return None, "%s '%s' not found (available: %s)" % (label, name, ", ".join(sorted(set(e.Name for e in items))))
+    if collector_class is PipeType:
+        # a type without elbow/junction routing rules (Revit's "Default") cannot get fittings: prefer one that has them
+        for e in items:
+            rp = e.RoutingPreferenceManager
+            if rp.GetNumberOfRules(RoutingPreferenceRuleGroupType.Elbows) and rp.GetNumberOfRules(RoutingPreferenceRuleGroupType.Junctions):
+                return e, None
     return items[0], None
 
 
@@ -154,7 +166,8 @@ def generic_symbol(category, fr):
 def single_layer_type(types, name, thick_mm):
     """A wall or floor type of this thickness: the first type, duplicated, its one layer resized (a multi-layer type is
     left as it is and the real thickness is reported)."""
-    base = types[0]
+    # the base: a one-layer type if there is one (its width can be set), else the first
+    base = next((t for t in types if t.GetCompoundStructure() is not None and t.GetCompoundStructure().LayerCount == 1), types[0])
     full = "Pointloom %s %.0f" % (name, thick_mm)
     for t in types:
         if t.Name == full:
@@ -306,7 +319,8 @@ try:
         report.append("walls created: %d of %d" % (nw, len(model["walls"])))
         # 6. slabs: the top outline at its height (Revit 2022 and later)
         ns = 0
-        floor_types = list(FilteredElementCollector(doc).OfClass(FloorType).ToElements())
+        # only real floors: FloorType also covers foundation slabs
+        floor_types = [t for t in FilteredElementCollector(doc).OfClass(FloorType).ToElements() if t.Category is not None and t.Category.Id.IntegerValue == int(BuiltInCategory.OST_Floors)]
         for sl in model["slabs"]:
             try:
                 ft, note = single_layer_type(floor_types, "slab", sl["thick"]) if floor_types else (None, "no floor type in the project")
@@ -315,13 +329,15 @@ try:
                     break
                 if note:
                     report.append("slab: " + note)
-                pts = [pt(c, shift) for c in sl["corners"]]
+                pts = [pt(c, shift) for c in sl.get("loop", sl["corners"])]
                 z = pts[0].Z
                 loop = CurveLoop()
-                for j in range(4):
-                    p0, p1 = pts[j], pts[(j + 1) % 4]
+                for j in range(len(pts)):
+                    p0, p1 = pts[j], pts[(j + 1) % len(pts)]
                     loop.Append(Line.CreateBound(XYZ(p0.X, p0.Y, z), XYZ(p1.X, p1.Y, z)))
-                floor = Floor.Create(doc, List[CurveLoop]([loop]), ft.Id, level.Id)
+                loops = List[CurveLoop]()
+                loops.Add(loop)
+                floor = Floor.Create(doc, loops, ft.Id, level.Id)
                 # Floor.Create puts the top on the level: lift it to the scanned height
                 lift = floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)
                 if lift is not None and not lift.IsReadOnly:

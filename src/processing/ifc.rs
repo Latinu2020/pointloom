@@ -256,12 +256,26 @@ pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], orig
     let pipes: Vec<Member> = objects.iter().filter_map(|o| super::fit::detected_pipe(o)).collect();
     let up = f.add("IFCDIRECTION((0.,0.,1.))");
     for m in members.iter().chain(&pipes) {
-        let prof = profile(&mut f, &m.item);
-        let loc = f.point([m.start[0], m.start[1], m.start[2] - level]);
-        let ax = f.add(format!("IFCDIRECTION(({},{},{}))", r(m.axis[0]), r(m.axis[1]), r(m.axis[2])));
-        let xd = f.add(format!("IFCDIRECTION(({},{},{}))", r(m.xdir[0]), r(m.xdir[1]), r(m.xdir[2])));
-        let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
-        let solid = f.add(format!("IFCEXTRUDEDAREASOLID(#{prof},#{pos},#{up},{})", r(m.length)));
+        let solid = if m.role == Role::Slab && m.outline.len() >= 3 {
+            // a floor with its own outline: the polygon lies flat on the top face and is extruded down by the thickness
+            let Section::Rect { h: thick, .. } = m.item.sec else { continue };
+            let pts: Vec<usize> = m.outline.iter().chain(m.outline.first()).map(|q| f.add(format!("IFCCARTESIANPOINT(({},{}))", r(q[0]), r(q[1])))).collect();
+            let line = f.add(format!("IFCPOLYLINE(({}))", pts.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(",")));
+            let prof = f.add(format!("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'{}',#{line})", text(&m.item.name)));
+            let loc = f.point([m.start[0], m.start[1], m.start[2] + thick / 2.0 - level]);
+            let ax = f.add("IFCDIRECTION((0.,0.,1.))");
+            let xd = f.add(format!("IFCDIRECTION(({},{},0.))", r(m.axis[0]), r(m.axis[1])));
+            let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
+            let down = f.add("IFCDIRECTION((0.,0.,-1.))");
+            f.add(format!("IFCEXTRUDEDAREASOLID(#{prof},#{pos},#{down},{})", r(thick)))
+        } else {
+            let prof = profile(&mut f, &m.item);
+            let loc = f.point([m.start[0], m.start[1], m.start[2] - level]);
+            let ax = f.add(format!("IFCDIRECTION(({},{},{}))", r(m.axis[0]), r(m.axis[1]), r(m.axis[2])));
+            let xd = f.add(format!("IFCDIRECTION(({},{},{}))", r(m.xdir[0]), r(m.xdir[1]), r(m.xdir[2])));
+            let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
+            f.add(format!("IFCEXTRUDEDAREASOLID(#{prof},#{pos},#{up},{})", r(m.length)))
+        };
         let shape = f.add(format!("IFCSHAPEREPRESENTATION(#{body},'Body','SweptSolid',(#{solid}))"));
         let def = f.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape}))"));
         let place = f.placement(Some(storey_place), [0.0; 3]);
@@ -370,11 +384,14 @@ mod tests {
             length: 5.0,
             rms: 0.002,
             covered: 0.6,
+            outline: Vec::new(),
         };
+        // an L-shaped floor: its outline becomes a flat polygon extruded down
+        let l = Member { role: Role::Slab, item: Item { name: "Slab 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]] };
         let elbow = Fitting::Elbow { item: beam.item.clone(), start: [0.0, 0.0, 3.0], dir: [1.0, 0.0, 0.0], centre: [0.0, 0.3, 3.0], normal: [0.0, 0.0, 1.0], angle: 1.5 };
-        write(&objs.iter().collect::<Vec<_>>(), &[beam], &[elbow], [436000.0, 919000.0, 12.0], &path).unwrap();
+        write(&objs.iter().collect::<Vec<_>>(), &[beam, l], &[elbow], [436000.0, 919000.0, 12.0], &path).unwrap();
         let s = std::fs::read_to_string(&path).unwrap();
-        for class in ["IFCPROJECT(", "IFCSITE(", "IFCBUILDING(", "IFCBUILDINGSTOREY(", "IFCWALL(", "IFCSLAB(", "IFCDOOR(", "IFCBUILDINGELEMENTPROXY(", "IFCPIPESEGMENT(", "IFCBEAM(", "IFCISHAPEPROFILEDEF(.AREA.,'HEB 200'", "IFCCIRCLEPROFILEDEF(.AREA.,'DN200'", "IFCEXTRUDEDAREASOLID(", "IFCREVOLVEDAREASOLID(", "IFCPIPEFITTING("] {
+        for class in ["IFCPROJECT(", "IFCSITE(", "IFCBUILDING(", "IFCBUILDINGSTOREY(", "IFCWALL(", "IFCSLAB(", "IFCDOOR(", "IFCBUILDINGELEMENTPROXY(", "IFCPIPESEGMENT(", "IFCBEAM(", "IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Slab 20 cm'", "IFCISHAPEPROFILEDEF(.AREA.,'HEB 200'", "IFCCIRCLEPROFILEDEF(.AREA.,'DN200'", "IFCEXTRUDEDAREASOLID(", "IFCREVOLVEDAREASOLID(", "IFCPIPEFITTING("] {
             assert!(s.contains(class), "{class}");
         }
         // every #n that is used was defined, and defined once

@@ -51,6 +51,8 @@ pub struct Member {
     pub length: f64,
     pub rms: f64,
     pub covered: f64,
+    /// a slab's outline in plan, as (along the axis, along xdir) from `start`; empty = the rectangle of its section
+    pub outline: Vec<[f64; 2]>,
 }
 
 impl Member {
@@ -259,8 +261,9 @@ pub fn axis_at(pts: &[P3], at: P3) -> Option<P3> {
 
 /// The floor under a click: the level of the scanned top face and the rectangle it covers, grown from the click over
 /// 10 cm cells with points at that level (gaps up to 20 cm are bridged), turned to its main direction.
-/// Gives the middle of the top face, the long direction, the length, the width and the share of it with points.
-pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64)> {
+/// Gives the middle of the top face, the long direction, the length, the width, the share of it with points and the
+/// outline of the cells in plan (world x, y; simplified to about 12 cm).
+pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64, Vec<[f64; 2]>)> {
     let cell = 0.1;
     let band = 2.0 * tol + 0.01;
     let flat: Vec<P3> = pts.iter().copied().filter(|p| (p[2] - at[2]).abs() < band).collect();
@@ -319,7 +322,83 @@ pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64)> {
     let centre = [mid[0] + u[0] * cu + v[0] * cv, mid[1] + u[1] * cu + v[1] * cv, z];
     let (len, wid) = (hi[0] - lo[0], hi[1] - lo[1]);
     let share = (m * cell * cell / (len * wid)).min(1.0);
-    Some(if len >= wid { (centre, [u[0], u[1], 0.0], len, wid, share) } else { (centre, [v[0], v[1], 0.0], wid, len, share) })
+    let outline = simplify(&cell_outline(&seen, cell), 1.2 * cell);
+    Some(if len >= wid { (centre, [u[0], u[1], 0.0], len, wid, share, outline) } else { (centre, [v[0], v[1], 0.0], wid, len, share, outline) })
+}
+
+/// The outer boundary of a set of grid cells, counter-clockwise, as corner points (holes are ignored).
+fn cell_outline(cells: &std::collections::HashSet<(i64, i64)>, cell: f64) -> Vec<[f64; 2]> {
+    type V = (i64, i64);
+    let mut edges: std::collections::HashSet<(V, V)> = Default::default();
+    for &(i, j) in cells {
+        for (a, b) in [((i, j), (i + 1, j)), ((i + 1, j), (i + 1, j + 1)), ((i + 1, j + 1), (i, j + 1)), ((i, j + 1), (i, j))] {
+            // an edge shared with a neighbour appears twice, in opposite directions: neither is on the boundary
+            if !edges.remove(&(b, a)) {
+                edges.insert((a, b));
+            }
+        }
+    }
+    let mut from: std::collections::HashMap<V, Vec<V>> = Default::default();
+    for &(a, b) in &edges {
+        from.entry(a).or_default().push(b);
+    }
+    let mut best: Vec<V> = Vec::new();
+    let mut best_area = 0.0;
+    while let Some(&s) = from.iter().find(|(_, v)| !v.is_empty()).map(|(k, _)| k) {
+        let mut ring = vec![s];
+        let mut cur = s;
+        while let Some(n) = from.get_mut(&cur).and_then(|v| v.pop()) {
+            if n == s {
+                break;
+            }
+            ring.push(n);
+            cur = n;
+        }
+        let area = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| (a.0 * b.1 - b.0 * a.1) as f64).sum::<f64>() / 2.0;
+        if area > best_area {
+            (best, best_area) = (ring, area);
+        }
+    }
+    best.iter().map(|&(x, y)| [x as f64 * cell, y as f64 * cell]).collect()
+}
+
+/// Douglas-Peucker on a closed polygon: the corners that matter at `tol`.
+pub fn simplify(poly: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
+    if poly.len() < 4 {
+        return poly.to_vec();
+    }
+    // split the ring at its first point and the point farthest from it
+    let far = (1..poly.len()).max_by(|&a, &b| dist2(poly[0], poly[a]).total_cmp(&dist2(poly[0], poly[b]))).unwrap();
+    let mut keep = vec![false; poly.len()];
+    keep[0] = true;
+    keep[far] = true;
+    let n = poly.len();
+    let mut stack = vec![(0, far), (far, n)];
+    while let Some((i, j)) = stack.pop() {
+        let (a, b) = (poly[i], poly[j % n]);
+        let (m, d) = (i + 1..j).map(|k| (k, seg_dist(poly[k], a, b))).fold((0, -1.0), |w, c| if c.1 > w.1 { c } else { w });
+        if d > tol {
+            keep[m] = true;
+            stack.push((i, m));
+            stack.push((m, j));
+        }
+    }
+    poly.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect()
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let l2 = dist2(a, b);
+    let t = if l2 == 0.0 { 0.0 } else { (((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / l2).clamp(0.0, 1.0) };
+    dist2(p, [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]).sqrt()
+}
+
+/// The area of a polygon, positive when it runs counter-clockwise.
+pub fn area(poly: &[[f64; 2]]) -> f64 {
+    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0
 }
 
 /// A pipe fitting joining two modelled pipes.
@@ -351,7 +430,7 @@ impl Fitting {
             Fitting::Elbow { .. } => Vec::new(),
             Fitting::Tee { run, branch, at, run_dir, branch_dir, reach } => {
                 let side = |d: P3| unit(cross(d, if d[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
-                let piece = |item: &Item, start: P3, axis: P3, length: f64| Member { role: Role::Pipe, item: item.clone(), start, axis, xdir: side(axis), length, rms: 0.0, covered: 0.0 };
+                let piece = |item: &Item, start: P3, axis: P3, length: f64| Member { role: Role::Pipe, item: item.clone(), start, axis, xdir: side(axis), length, rms: 0.0, covered: 0.0, outline: Vec::new() };
                 vec![piece(run, sub(*at, mul(*run_dir, *reach)), *run_dir, 2.0 * reach), piece(branch, *at, *branch_dir, *reach)]
             }
         }
@@ -461,7 +540,7 @@ pub fn detected_pipe(o: &super::detect::Object) -> Option<Member> {
     let axis = unit(sub(b, a));
     let xdir = unit(cross(axis, if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
     let length = dot(sub(b, a), sub(b, a)).sqrt();
-    Some(Member { role: Role::Pipe, item, start: a, axis, xdir, length, rms: o.rms as f64, covered: 1.0 })
+    Some(Member { role: Role::Pipe, item, start: a, axis, xdir, length, rms: o.rms as f64, covered: 1.0, outline: Vec::new() })
 }
 
 /// True when `a` lies along `b`: parallel, on its axis, and over half of the shorter one's length shared.
@@ -738,7 +817,7 @@ pub fn member(role: Role, item: Item, f: &Fit, pl: &Plane, t0: f64, t1: f64) -> 
     let (o, u, v, n) = ([pl.origin.x, pl.origin.y, pl.origin.z], [pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z], [pl.n.x, pl.n.y, pl.n.z]);
     let at = add(o, add(mul(u, f.centre[0]), mul(v, f.centre[1])));
     let (s, c) = f.angle.sin_cos();
-    Member { role, item, start: add(at, mul(n, t0)), axis: n, xdir: add(mul(u, c), mul(v, s)), length: t1 - t0, rms: f.rms, covered: f.covered }
+    Member { role, item, start: add(at, mul(n, t0)), axis: n, xdir: add(mul(u, c), mul(v, s)), length: t1 - t0, rms: f.rms, covered: f.covered, outline: Vec::new() }
 }
 
 /// A wall clicked in a plan cut: the face nearest `guess` (a line through the points), the other face if the scan
@@ -941,12 +1020,29 @@ mod tests {
             })
             .collect();
         pts.extend((0..3000).map(|_| [rng.gen_range(1.0..2.0), rng.gen_range(1.0..2.0), 1.75]));
-        let (c, dir, len, wid, _) = slab(&pts, add(mul(u, 1.0), add(mul(v, 1.0), [0.0, 0.0, 1.0])), 0.01).unwrap();
+        let (c, dir, len, wid, _, plan) = slab(&pts, add(mul(u, 1.0), add(mul(v, 1.0), [0.0, 0.0, 1.0])), 0.01).unwrap();
         assert!((len - 6.0).abs() < 0.25 && (wid - 4.0).abs() < 0.25, "{len} {wid}");
         assert!(dot(dir, u).abs() > 0.99, "{dir:?}");
         assert!((c[2] - 1.0).abs() < 0.005);
         let mid = add(mul(u, 3.0), mul(v, 2.0));
         assert!((c[0] - mid[0]).hypot(c[1] - mid[1]) < 0.15, "{c:?}");
+        // its outline is a few corners, not one per cell, and covers about the floor's 24 m2
+        assert!(plan.len() <= 8 && (area(&plan) - 24.0).abs() < 1.5, "{} {}", plan.len(), area(&plan));
+    }
+
+    #[test]
+    fn an_l_shaped_floor_keeps_its_notch() {
+        let mut rng = StdRng::seed_from_u64(9);
+        // 6 x 4 m with a 3 x 2 m corner missing: 18 m2
+        let pts: Vec<P3> = (0..60000)
+            .filter_map(|_| {
+                let (x, y) = (rng.gen_range(0.0..6.0), rng.gen_range(0.0..4.0));
+                (!(x > 3.0 && y > 2.0)).then(|| [x, y, 1.0 + rng.gen_range(-0.003..0.003)])
+            })
+            .collect();
+        let (_, _, len, wid, _, plan) = slab(&pts, [1.0, 1.0, 1.0], 0.01).unwrap();
+        assert!(len * wid > 22.0, "{len} {wid}");
+        assert!((area(&plan) - 18.0).abs() < 1.0 && plan.len() >= 6 && plan.len() <= 8, "{} {}", plan.len(), area(&plan));
     }
 
     #[test]
@@ -962,7 +1058,7 @@ mod tests {
 
     fn pipe(start: P3, axis: P3, length: f64) -> Member {
         let it = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
-        Member { role: Role::Pipe, item: it, start, axis: unit(axis), xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 0.0 }
+        Member { role: Role::Pipe, item: it, start, axis: unit(axis), xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 0.0, outline: Vec::new() }
     }
 
     fn dn(n: &str) -> Item {

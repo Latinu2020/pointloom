@@ -106,19 +106,25 @@ pub fn slab(cloud: &Cloud, at: [f64; 3], tol: f64, thick: f64, keep: &(dyn Fn(&[
         .map(|p| p.pos.map(|c| c as f64))
         .filter(|p| (p[2] - at[2]).abs() < 0.1)
         .collect();
-    let (c, dir, len, wid, share) = fit::slab(&near, at, tol)?;
+    let (c, dir, len, wid, share, plan) = fit::slab(&near, at, tol)?;
     // how far the floor points stray from the level found
     let on: Vec<f64> = near.iter().filter(|p| (p[2] - c[2]).abs() < 2.0 * tol + 0.01).map(|p| p[2] - c[2]).collect();
     let rms = (on.iter().map(|d| d * d).sum::<f64>() / on.len().max(1) as f64).sqrt();
+    let start = [c[0] - dir[0] * len / 2.0, c[1] - dir[1] * len / 2.0, c[2] - thick / 2.0];
+    let xdir = [-dir[1], dir[0], 0.0];
+    // the outline in the slab's own axes; a floor that is just a rectangle keeps the rectangle
+    let local: Vec<[f64; 2]> = plan.iter().map(|p| [(p[0] - start[0]) * dir[0] + (p[1] - start[1]) * dir[1], (p[0] - start[0]) * xdir[0] + (p[1] - start[1]) * xdir[1]]).collect();
+    let outline = if local.len() >= 3 && fit::area(&local) < 0.97 * len * wid { local } else { Vec::new() };
     Some(Member {
         role: Role::Slab,
         item: Item { name: format!("{} {:.0} cm", tr!("Placă", "Slab"), thick * 100.0), sec: Section::Rect { w: wid, h: thick } },
-        start: [c[0] - dir[0] * len / 2.0, c[1] - dir[1] * len / 2.0, c[2] - thick / 2.0],
+        start,
         axis: dir,
-        xdir: [-dir[1], dir[0], 0.0],
+        xdir,
         length: len,
         rms,
         covered: share,
+        outline,
     })
 }
 
@@ -332,7 +338,7 @@ mod tests {
 
     fn member(family: Family, role: Role, name: &str, start: [f64; 3], axis: [f64; 3], length: f64) -> Member {
         let item = family.items().into_iter().find(|i| i.name == name).unwrap();
-        Member { role, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0 }
+        Member { role, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0, outline: Vec::new() }
     }
 
     #[test]

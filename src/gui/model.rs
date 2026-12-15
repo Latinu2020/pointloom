@@ -476,6 +476,31 @@ impl Modeller {
                     _ => STEEL,
                 }
             };
+            // a floor with its own outline: a flat polygon, its top face at start + half the thickness
+            if let (Role::Slab, Section::Rect { h: thick, .. }) = (m.role, m.item.sec) {
+                if m.outline.len() >= 3 {
+                    let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
+                    let top = |q: [f64; 2], dz: f64| Vector3::from(m.start) + a * q[0] + x * q[1] + Vector3::new(0.0, 0.0, thick / 2.0 + dz);
+                    let mut put = |p: Vector3<f64>, n: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], rgba: [rgb[0], rgb[1], rgb[2], 255] });
+                    let o = &m.outline;
+                    for tri in fill(o) {
+                        for k in tri {
+                            put(top(o[k], 0.0), Vector3::z());
+                        }
+                        for k in tri.into_iter().rev() {
+                            put(top(o[k], -thick), -Vector3::z());
+                        }
+                    }
+                    for k in 0..o.len() {
+                        let (q0, q1) = (o[k], o[(k + 1) % o.len()]);
+                        let n = (a * (q1[0] - q0[0]) + x * (q1[1] - q0[1])).cross(&Vector3::z()).try_normalize(1e-12).unwrap_or(Vector3::z());
+                        for (q, dz) in [(q0, 0.0), (q1, -thick), (q1, 0.0), (q0, 0.0), (q0, -thick), (q1, -thick)] {
+                            put(top(q, dz), n);
+                        }
+                    }
+                    continue;
+                }
+            }
             let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
             let y = a.cross(&x);
             let s = Vector3::from(m.start);
@@ -1126,9 +1151,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_l_shaped_slab_is_drawn_as_its_outline() {
+        let sec = Section::Rect { w: 4.0, h: 0.2 };
+        let m = Member { role: Role::Slab, item: crate::processing::catalog::Item { name: "Slab".into(), sec }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]] };
+        let md = Modeller { members: vec![m], ..Default::default() };
+        // the solid's volume (signed tetrahedra to the origin) is the L's 14 m2 times 0.2 m
+        let v: f64 = md.solids().chunks(3).map(|t| {
+            let p = |k: usize| Vector3::new(t[k].pos[0] as f64, t[k].pos[1] as f64, t[k].pos[2] as f64);
+            p(0).dot(&p(1).cross(&p(2))) / 6.0
+        }).sum();
+        assert!((v.abs() - 14.0 * 0.2).abs() < 1e-3, "{v}");
+    }
+
+    #[test]
     fn ends_can_be_moved_and_an_element_split() {
         let hea = Family::Hea.items().into_iter().find(|i| i.name == "HEA 140").unwrap();
-        let m = Member { role: Role::Beam, item: hea, start: [0.0, 0.0, 3.0], axis: [1.0, 0.0, 0.0], xdir: [0.0, 0.0, 1.0], length: 4.0, rms: 0.0, covered: 1.0 };
+        let m = Member { role: Role::Beam, item: hea, start: [0.0, 0.0, 3.0], axis: [1.0, 0.0, 0.0], xdir: [0.0, 0.0, 1.0], length: 4.0, rms: 0.0, covered: 1.0, outline: Vec::new() };
         let mut md = Modeller { members: vec![m], ..Default::default() };
         // the far end moves up: the beam tilts, its section stays square to the new axis
         md.set_ends(0, [0.0, 0.0, 3.0], [3.0, 0.0, 7.0]);
