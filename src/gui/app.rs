@@ -1032,7 +1032,8 @@ impl App {
                     }
                 }
             }
-            let solids = self.model.solids();
+            // the modelled elements show in the Modelling tab only; the scan alone is what opens
+            let solids = if self.modelling { self.model.solids() } else { Vec::new() };
             if solids != self.solids {
                 self.renderer.lock().unwrap().set_solids(solids.clone());
                 self.solids = solids;
