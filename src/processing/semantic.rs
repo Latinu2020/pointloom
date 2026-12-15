@@ -126,7 +126,7 @@ mod tests {
     use super::*;
 
     fn plane(c: [[f32; 3]; 4]) -> Object {
-        Object { kind: Kind::Slope, shape: Shape::Plane { corners: c }, points: 1000 }
+        Object { kind: Kind::Slope, shape: Shape::Plane { corners: c }, points: 1000, rms: 0.0 }
     }
     /// flat, from (x0, y0) to (x1, y1) at height z
     fn flat(x0: f32, y0: f32, x1: f32, y1: f32, z: f32) -> Object {

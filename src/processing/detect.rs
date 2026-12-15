@@ -61,6 +61,8 @@ pub struct Object {
     pub kind: Kind,
     pub shape: Shape,
     pub points: usize,
+    /// how far (m) the points lay from the plane or the cylinder, as a root mean square
+    pub rms: f32,
 }
 
 impl Object {
@@ -68,9 +70,9 @@ impl Object {
         match &self.shape {
             Shape::Plane { corners: c } => {
                 let len = |a: [f32; 3], b: [f32; 3]| dist2(a, b).sqrt();
-                format!("{:.1} × {:.1} m", len(c[0], c[1]), len(c[0], c[3]))
+                format!("{:.1} × {:.1} m, ±{:.0} mm", len(c[0], c[1]), len(c[0], c[3]), self.rms * 1000.0)
             }
-            Shape::Pipe { a, b, r } => format!("Ø{:.0} mm, {:.1} m", r * 2000.0, dist2(*a, *b).sqrt()),
+            Shape::Pipe { a, b, r } => format!("Ø{:.0} mm, {:.1} m, ±{:.0} mm", r * 2000.0, dist2(*a, *b).sqrt(), self.rms * 1000.0),
         }
     }
 }
@@ -214,7 +216,7 @@ fn planes(pts: &[Node], s: f32, ix: &Index, label: &mut [u32], objs: &mut Vec<Ob
                 } else {
                     Kind::Slope
                 };
-                objs.push(Object { kind, shape: Shape::Plane { corners }, points: members.len() });
+                objs.push(Object { kind, shape: Shape::Plane { corners }, points: members.len(), rms: rms as f32 });
             }
         }
         if !ok {
@@ -328,20 +330,37 @@ fn refine(c: &Candidate, pts: &[Node], comp: &[u32], l: &Limits) -> Option<(Obje
     }
     along.sort_by(f64::total_cmp);
     let (t0, t1) = (pick(&along, 0.01), pick(&along, 0.99));
-    // seen over an unbroken arc of at least 150 degrees: the rounded corner of a room or a cabinet shows a quarter
-    let seen = angle.map(|n| n >= (on.len() / 33).max(3));
-    let arc = (0..12).map(|s| (0..12).take_while(|k| seen[(s + k) % 12]).count()).max().unwrap_or(0);
-    if t1 - t0 < 3.0 * r || arc < 5 {
+    if t1 - t0 < 3.0 * r {
         return None;
     }
-    // and hollow: the points of the group that lie inside the circle belong to a plate or a wall the circle only touches
-    let inside = comp.iter().filter(|&&i| {
+    // the longest unbroken arc (in 30 degree steps) over which every step holds at least `share` of the points
+    let arc = |share: f64| {
+        let seen = angle.map(|n| n as f64 >= (share * on.len() as f64).max(3.0));
+        (0..12).map(|s| (0..12).take_while(|k| seen[(s + k) % 12]).count()).max().unwrap_or(0)
+    };
+    // the points of the group between the axis and the wall, and those near the wall
+    let (mut inside, mut ring) = (0usize, 0usize);
+    for &i in comp {
         let d = v(pts[i as usize].pos) - centre;
         let (a, q) = (d.dot(&axis), (d - axis * d.dot(&axis)).norm());
-        a >= t0 && a <= t1 && q < 0.7 * r
-    });
-    if inside.count() as f64 > 0.08 * on.len() as f64 {
-        return None;
+        if a >= t0 && a <= t1 {
+            inside += (q < 0.6 * r) as usize;
+            ring += (q > 0.6 * r && q < 1.4 * r) as usize;
+        }
+    }
+    let rms = (on.iter().map(|&i| { let d = v(pts[i as usize].pos) - centre; ((d - axis * d.dot(&axis)).norm() - r).powi(2) }).sum::<f64>() / on.len() as f64).sqrt();
+    let n = on.len() as f64;
+    if arc(0.01) >= 10 {
+        // seen nearly all round (300 degrees): a pipe, unless the circle only sits in a cloud of other things
+        if inside as f64 > 0.5 * n || n < 0.25 * ring as f64 {
+            return None;
+        }
+    } else {
+        // seen from one side: at least 150 degrees (a rounded corner shows a quarter), hollow (a plate or a wall the
+        // circle only touches fills it), and round to a few percent of the radius (furniture and clutter are not)
+        if arc(0.03) < 5 || inside as f64 > 0.08 * n || rms > 0.05 * r + 0.004 {
+            return None;
+        }
     }
     let step = r.max(4.0 * l.s);
     let bins = ((t1 - t0) / step).ceil() as usize + 1;
@@ -353,7 +372,7 @@ fn refine(c: &Candidate, pts: &[Node], comp: &[u32], l: &Limits) -> Option<(Obje
         return None;
     }
     let shape = Shape::Pipe { a: f(centre + axis * t0), b: f(centre + axis * t1), r: r as f32 };
-    Some((Object { kind: Kind::Pipe, shape, points: on.len() }, on))
+    Some((Object { kind: Kind::Pipe, shape, points: on.len(), rms: rms as f32 }, on))
 }
 
 /// Pipes: what the planes left is split into groups of touching points, each group is searched for cylinders.
@@ -380,19 +399,31 @@ fn pipes(pts: &[Node], s: f32, ix: &Index, label: &mut [u32], objs: &mut Vec<Obj
                 }
             }
         }
-        // a pipe in a group, then the same search in what remains
-        for _ in 0..20 {
-            if comp.len() < 120 {
+        // a pipe in a group, then the same search in what remains; a circle that is not a pipe takes its points
+        // out of the search, so the next best one is tried
+        let mut misses = 0;
+        for round in 0..200u64 {
+            if comp.len() < 120 || misses >= 12 {
                 break;
             }
-            let best = (0..400u64).into_par_iter().filter_map(|t| trial(t, pts, &comp, &l)).max_by_key(|c| c.inliers);
-            let Some((obj, on)) = best.filter(|c| c.inliers >= 120).and_then(|c| refine(&c, pts, &comp, &l)) else { break };
-            let id = objs.len() as u32 + 2;
-            for &i in &on {
-                label[i as usize] = id;
+            ensure!(!cancel.load(Ordering::Relaxed), tr!("Oprit.", "Stopped."));
+            let best = (0..400u64).into_par_iter().filter_map(|t| trial(round * 400 + t, pts, &comp, &l)).max_by_key(|c| c.inliers);
+            let Some(c) = best.filter(|c| c.inliers >= 120) else { break };
+            match refine(&c, pts, &comp, &l) {
+                Some((obj, on)) => {
+                    let id = objs.len() as u32 + 2;
+                    for &i in &on {
+                        label[i as usize] = id;
+                    }
+                    objs.push(obj);
+                    comp.retain(|&i| label[i as usize] <= 1);
+                    misses = 0;
+                }
+                None => {
+                    comp.retain(|&i| !on_cylinder(&pts[i as usize], c.centre, c.axis, c.r, &l));
+                    misses += 1;
+                }
             }
-            objs.push(obj);
-            comp.retain(|&i| label[i as usize] <= 1);
         }
     }
     Ok(())

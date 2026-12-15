@@ -1,8 +1,11 @@
+pub mod catalog;
 pub mod cloud;
 pub mod contour;
 pub mod detect;
 pub mod dxf;
 pub mod export;
+pub mod fit;
+pub mod ifc;
 pub mod mesh;
 pub mod poisson;
 mod semantic;

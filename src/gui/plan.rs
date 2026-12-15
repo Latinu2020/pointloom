@@ -3,6 +3,8 @@ use super::render::{nice, turbo};
 use super::theme::{bold, Palette};
 use crate::processing::contour::{self, Output, Plane, Request};
 use crate::processing::dxf::Poly;
+use crate::processing::catalog::{nearest_pipe, Family, Item, Section};
+use crate::processing::fit::{self, Member, Role};
 use crate::processing::Cloud;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, TextureHandle, TextureOptions};
 use egui_phosphor::regular as icon;
@@ -54,6 +56,16 @@ pub struct PlanView {
     show_lines: bool,
     measure: bool,
     taken: Vec<[f32; 2]>,
+    /// modelling: a click on the cut places the chosen catalogue section there
+    place: bool,
+    family: Family,
+    /// the size within the family, or none for the one that fits best
+    size: Option<usize>,
+    tol_mm: f32,
+    gap_m: f32,
+    pub members: Vec<Member>,
+    selected: Option<usize>,
+    said: String,
 }
 
 impl Default for PlanView {
@@ -78,6 +90,14 @@ impl Default for PlanView {
             overview: None,
             terrain_tex: None,
             terrain_dirty: false,
+            place: false,
+            family: Family::Pipe,
+            size: None,
+            tol_mm: 10.0,
+            gap_m: 0.5,
+            members: Vec::new(),
+            selected: None,
+            said: String::new(),
             show_section: false,
             centre: [0.0; 2],
             scale: 20.0,
@@ -97,7 +117,7 @@ fn id_of(c: &Arc<Cloud>) -> usize {
 impl PlanView {
     /// New scan: the values that make sense for it.
     fn reset(&mut self, c: &Arc<Cloud>) {
-        *self = PlanView { mode: self.mode, cloud_id: id_of(c), ..Default::default() };
+        *self = PlanView { mode: self.mode, cloud_id: id_of(c), members: std::mem::take(&mut self.members), ..Default::default() };
         let (lo, hi) = (c.core[0], c.core[1]);
         self.z = (lo[2] as f64 + c.origin[2] + 1.2).min((hi[2] as f64 + lo[2] as f64) / 2.0 + c.origin[2]);
         let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.0);
@@ -286,7 +306,91 @@ impl PlanView {
             if cloud.points.len() as u64 > 0 && (cloud.points.len() as u64) < cloud.total {
                 ui.label(RichText::new(tr!("Scanarea e rărită la citire; felia are mai puține puncte decât în fișier.", "The scan is thinned when read; the slice has fewer points than the file.")).size(12.0).color(p.dim));
             }
+            self.ui_catalogue(ui, p);
         }
+    }
+
+    /// The modelling controls: what to place and how tightly it must sit on the points.
+    fn ui_catalogue(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new(tr!("Modelare din catalog", "Model from the catalogue")).font(bold(14.5)));
+        let b = egui::Button::new(RichText::new(tr!(format!("{}  Plasează la clic", icon::CURSOR_CLICK), format!("{}  Place on click", icon::CURSOR_CLICK))).color(if self.place { p.on_accent } else { p.text })).fill(if self.place { p.accent } else { p.field });
+        if ui.add_sized([ui.available_width(), 30.0], b).clicked() {
+            self.place = !self.place;
+            self.measure = false;
+        }
+        let families: Vec<Family> = [Family::Pipe].into_iter().chain(Family::STEEL).chain((self.mode == Mode::Plan).then_some(Family::Wall)).collect();
+        if !families.contains(&self.family) {
+            self.family = Family::Pipe;
+        }
+        let before = self.family;
+        egui::ComboBox::from_id_salt("family").width(ui.available_width() - 8.0).selected_text(self.family.name()).show_ui(ui, |ui| {
+            for f in families {
+                ui.selectable_value(&mut self.family, f, f.name());
+            }
+        });
+        if self.family != before {
+            self.size = None;
+        }
+        let items = self.family.items();
+        if self.family != Family::Wall {
+            let shown = self.size.and_then(|i| items.get(i)).map_or(tr!("Auto (cea mai potrivită)", "Auto (best fit)").to_string(), |i| i.name.clone());
+            egui::ComboBox::from_id_salt("size").width(ui.available_width() - 8.0).selected_text(shown).height(320.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.size, None, tr!("Auto (cea mai potrivită)", "Auto (best fit)"));
+                for (i, it) in items.iter().enumerate() {
+                    ui.selectable_value(&mut self.size, Some(i), &it.name);
+                }
+            });
+        }
+        ui.label(RichText::new(tr!("Toleranța potrivirii", "Fit tolerance")).size(12.5).color(p.dim));
+        ui.add(egui::Slider::new(&mut self.tol_mm, 2.0..=40.0).suffix(" mm").max_decimals(0));
+        ui.label(RichText::new(tr!("Golul maxim de-a lungul elementului", "Largest gap along the element")).size(12.5).color(p.dim));
+        ui.add(egui::Slider::new(&mut self.gap_m, 0.1..=3.0).suffix(" m").max_decimals(1));
+        let help = match self.mode {
+            Mode::Plan => tr!("În plan: stâlpi, țevi verticale și pereți. Clic pe secțiunea elementului; lungimea urmează norul în sus și în jos.", "In plan: columns, vertical pipes and walls. Click on the element's section; its length follows the scan up and down."),
+            _ => tr!("În secțiune: grinzi și țevi care trec prin tăietură. Clic pe secțiunea elementului; lungimea urmează norul în ambele sensuri.", "In section: beams and pipes that cross the cut. Click on the element's section; its length follows the scan both ways."),
+        };
+        ui.label(RichText::new(help).size(12.0).color(p.dim));
+        if !self.said.is_empty() {
+            ui.label(RichText::new(&self.said).size(12.5).color(p.accent));
+        }
+    }
+
+    /// Places the chosen section on the points of the cut near `at` (cut coordinates) and follows it along the scan.
+    fn place_at(&mut self, cloud: &Cloud, at: [f32; 2]) {
+        let pl = self.plane(cloud);
+        let pts: Vec<[f64; 2]> = self.live.iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+        let (guess, tol) = ([at[0] as f64, at[1] as f64], self.tol_mm as f64 / 1000.0);
+        let items = self.family.items();
+        let fitted: Option<(Item, fit::Fit)> = match (self.family, self.size) {
+            (Family::Wall, _) => fit::wall(&pts, guess, tol),
+            (_, Some(i)) => items.get(i).and_then(|it| fit::fit(&it.sec, &pts, guess, tol).map(|f| (it.clone(), f))),
+            (Family::Pipe, None) => fit::circle(&pts, guess, 1.0, tol).and_then(|(c, r)| {
+                // the catalogue pipe of that diameter, put back on the points with its own diameter
+                let it = nearest_pipe(2.0 * r).unwrap_or(Item { name: format!("D{:.0}", 2000.0 * r), sec: Section::Circle { d: 2.0 * r } });
+                fit::fit(&it.sec, &pts, c, tol).map(|f| (it, f))
+            }),
+            (f, None) => fit::fit_best(f, &pts, guess, tol),
+        };
+        let Some((item, f)) = fitted else {
+            self.said = tr!("Nu am găsit destule puncte acolo pentru acest profil.", "Not enough points there for this section.").into();
+            return;
+        };
+        let Some((t0, t1)) = fit::extent(cloud, &pl, &item.sec, f.centre, f.angle, tol, self.gap_m as f64) else {
+            self.said = tr!("Profilul nu se continuă de-a lungul norului.", "The section does not continue along the scan.").into();
+            return;
+        };
+        let role = match (self.family, self.mode) {
+            (Family::Pipe, _) => Role::Pipe,
+            (Family::Wall, _) => Role::Wall,
+            (_, Mode::Plan) => Role::Column,
+            _ => Role::Beam,
+        };
+        let m = fit::member(role, item, &f, &pl, t0, t1);
+        self.said = m.describe();
+        self.members.push(m);
+        self.selected = Some(self.members.len() - 1);
     }
 
     fn refresh_live(&mut self, cloud: &Cloud) {
@@ -303,11 +407,14 @@ impl PlanView {
         ui.label(RichText::new(tr!("Afișare", "Display")).font(bold(14.5)));
         ui.checkbox(&mut self.show_points, tr!("Punctele din felie", "Slice points"));
         ui.checkbox(&mut self.show_lines, tr!("Conturul", "Contour"));
-        ui.checkbox(&mut self.measure, tr!("Măsoară (două clicuri)", "Measure (two clicks)"));
+        if ui.checkbox(&mut self.measure, tr!("Măsoară (două clicuri)", "Measure (two clicks)")).changed() && self.measure {
+            self.place = false;
+        }
         if self.measure && self.taken.len() == 2 {
             let d = ((self.taken[1][0] - self.taken[0][0]).powi(2) + (self.taken[1][1] - self.taken[0][1]).powi(2)).sqrt();
             ui.label(RichText::new(format!("{d:.3} m")).font(bold(15.0)).color(p.accent));
         }
+        self.ui_members(ui, p);
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new(tr!("Rezultat", "Result")).font(bold(14.5)));
@@ -342,6 +449,72 @@ impl PlanView {
             save = true;
         }
         save
+    }
+
+    /// The placed elements and the sheet of the selected one: its size, where it starts and how long it is.
+    fn ui_members(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.members.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new(tr!(format!("Elemente modelate · {}", self.members.len()), format!("Modelled elements · {}", self.members.len()))).font(bold(14.5)));
+        let mut drop = None;
+        egui::ScrollArea::vertical().id_salt("members").max_height(180.0).show(ui, |ui| {
+            for (i, m) in self.members.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(self.selected == Some(i), RichText::new(m.describe()).size(12.0)).clicked() {
+                        self.selected = Some(i);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(icon::TRASH).on_hover_text(tr!("Șterge", "Delete")).clicked() {
+                            drop = Some(i);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(i) = drop {
+            self.members.remove(i);
+            self.selected = None;
+        }
+        let Some(m) = self.selected.and_then(|i| self.members.get_mut(i)) else { return };
+        ui.add_space(4.0);
+        ui.label(RichText::new(&m.item.name).font(bold(13.0)));
+        // another size of the same family, centred where the fitted one was
+        let family = [Family::Pipe, Family::Ipe, Family::Hea, Family::Heb, Family::Upn, Family::Angle].into_iter().find(|f| f.items().iter().any(|i| i.name == m.item.name));
+        if let Some(f) = family {
+            let mut pick = m.item.name.clone();
+            egui::ComboBox::from_id_salt("resize").width(ui.available_width() - 8.0).selected_text(&pick).height(320.0).show_ui(ui, |ui| {
+                for it in f.items() {
+                    ui.selectable_value(&mut pick, it.name.clone(), &it.name);
+                }
+            });
+            if pick != m.item.name {
+                if let Some(it) = f.items().into_iter().find(|i| i.name == pick) {
+                    m.item = it;
+                }
+            }
+        }
+        // stretch the ends along the axis
+        let mut start = 0.0f64;
+        let mut len = m.length;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr!("Mută începutul", "Move the start")).size(12.5).color(p.dim));
+            ui.add(egui::DragValue::new(&mut start).speed(0.005).suffix(" m").max_decimals(3));
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr!("Lungime", "Length")).size(12.5).color(p.dim));
+            ui.add(egui::DragValue::new(&mut len).speed(0.005).range(0.01..=500.0).suffix(" m").max_decimals(3));
+        });
+        if start != 0.0 {
+            m.start = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * start);
+            m.length = (m.length - start).max(0.01);
+        } else if len != m.length {
+            m.length = len;
+        }
+        row(ui, p, tr!("Abatere (RMS)", "Deviation (RMS)"), &format!("{:.1} mm", m.rms * 1000.0));
+        row(ui, p, tr!("Contur acoperit", "Outline covered"), &format!("{:.0} %", m.covered * 100.0));
     }
 
     // ------------------------------------------------------------ the view
@@ -449,6 +622,12 @@ impl PlanView {
         if r.double_clicked() {
             self.fit = true;
         }
+        if self.place && !self.measure && r.clicked() && self.mode != Mode::Terrain && !(self.mode == Mode::Facade && !self.show_section) {
+            if let Some(m) = r.interact_pointer_pos() {
+                let at = self.to_world(rect, m);
+                self.place_at(cloud, at);
+            }
+        }
         if self.measure && r.clicked() {
             if let Some(m) = r.interact_pointer_pos() {
                 if self.taken.len() >= 2 {
@@ -503,6 +682,18 @@ impl PlanView {
                     let col = if stale { col.gamma_multiply(0.35) } else { col };
                     painter.add(Shape::line(pts, Stroke::new(w, col)));
                 }
+            }
+        }
+        // the placed elements where they cross this cut
+        if self.mode != Mode::Terrain && !overview_view {
+            let pl = self.plane(cloud);
+            for (i, m) in self.members.iter().enumerate() {
+                let Some((c, a)) = m.crossing(&pl) else { continue };
+                let (s, co) = a.sin_cos();
+                let mut pts: Vec<Pos2> = m.item.sec.outline().iter().map(|q| self.to_screen(rect, [(c[0] + co * q[0] - s * q[1]) as f32, (c[1] + s * q[0] + co * q[1]) as f32])).collect();
+                pts.push(pts[0]);
+                let col = if self.selected == Some(i) { Color32::from_rgb(247, 163, 36) } else { Color32::from_rgb(90, 200, 120) };
+                painter.add(Shape::line(pts, Stroke::new(2.0_f32, col)));
             }
         }
         // measuring

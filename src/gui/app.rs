@@ -2,7 +2,7 @@
 use super::render::{nice, turbo, Camera, Color, Renderer, Scene};
 use super::theme::{self, bold, Palette};
 use super::plan::PlanView;
-use crate::processing::{contour, detect, dxf, export::export, reconstruct, Cloud, Detection, Kind, Mesh, Params, Quality, Surface};
+use crate::processing::{contour, detect, dxf, ifc, export::export, reconstruct, Cloud, Detection, Kind, Mesh, Params, Quality, Surface};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, RichText, Sense, Stroke};
 use egui_phosphor::regular as icon;
 use std::path::{Path, PathBuf};
@@ -291,6 +291,20 @@ impl App {
         }
     }
 
+    fn save_ifc(&mut self) {
+        let Some(origin) = self.cloud.as_ref().map(|c| c.origin) else { return };
+        let objects: Vec<_> = self.detection.iter().flat_map(|d| d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned()).collect();
+        let members = self.plan.members.clone();
+        let name = self.files.first().and_then(|f| f.file_stem()).map_or("model".into(), |s| s.to_string_lossy().into_owned());
+        if let Some(p) = rfd::FileDialog::new().add_filter("IFC", &["ifc"]).set_file_name(format!("{name}.ifc")).save_file() {
+            self.run(move |_, say| {
+                say(0.5, tr!("Scriu modelul IFC", "Writing the IFC model"));
+                ifc::write(&objects.iter().collect::<Vec<_>>(), &members, origin, &p)?;
+                Ok(Done::Saved(p))
+            });
+        }
+    }
+
     /// Shows the detected objects, or the scan, in the preview as the checkbox says.
     fn sync_view(&mut self) {
         if self.want_found == self.shown_found {
@@ -343,6 +357,10 @@ impl App {
                         if ui.add_enabled(self.detection.is_some(), egui::Button::new(tr!("DXF  ·  pereți, planșee, țevi (AutoCAD, Revit)", "DXF  ·  walls, floors, pipes (AutoCAD, Revit)"))).clicked() {
                             ui.close_menu();
                             self.save_dxf();
+                        }
+                        if ui.add_enabled(self.detection.is_some() || !self.plan.members.is_empty(), egui::Button::new(tr!("IFC  ·  model BIM (Revit, ArchiCAD)", "IFC  ·  BIM model (Revit, ArchiCAD)"))).clicked() {
+                            ui.close_menu();
+                            self.save_ifc();
                         }
                     });
                 });
@@ -530,6 +548,13 @@ impl App {
                 if self.contours {
                     if self.plan.ui_right(ui, &p) && self.job.is_none() {
                         self.save_contours();
+                    }
+                    if !self.plan.members.is_empty() || self.detection.is_some() {
+                        ui.add_space(6.0);
+                        let b = egui::Button::new(RichText::new(tr!(format!("{}  Exportă IFC", icon::EXPORT), format!("{}  Export IFC", icon::EXPORT))).color(p.on_accent)).fill(p.accent);
+                        if ui.add_enabled_ui(self.job.is_none(), |ui| ui.add_sized([ui.available_width(), 34.0], b)).inner.clicked() {
+                            self.save_ifc();
+                        }
                     }
                     return;
                 }

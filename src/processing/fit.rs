@@ -1,0 +1,551 @@
+//! Fits a catalogue section onto the points of a cut, the way an operator lines up a profile in a section view:
+//! the section is moved and turned until its outline lies on the scanned points, then followed along the scan to
+//! find where the element starts and ends.
+//!
+//! A scan sees one or two sides of a steel member or a pipe, so the fit counts only points near the outline
+//! (truncated least squares) and scores how much of the outline the points cover.
+use super::catalog::{Family, Item, Section};
+use super::contour::Plane;
+use super::Cloud;
+
+type P2 = [f64; 2];
+type P3 = [f64; 3];
+
+#[derive(Clone, Debug)]
+pub struct Fit {
+    pub centre: P2,
+    /// turn of the section's x axis from the cut's u axis, radians
+    pub angle: f64,
+    /// root mean square distance of the points on the outline (m)
+    pub rms: f64,
+    pub points: usize,
+    /// share of the outline with a point within the tolerance
+    pub covered: f64,
+    /// mean squared distance cut at the tolerance, over the tolerance squared: places the section
+    loss: f64,
+    /// `loss` plus the outline left uncovered: picks the size
+    score: f64,
+}
+
+/// What an element is in the model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Pipe,
+    Beam,
+    Column,
+    Wall,
+}
+
+/// An element placed on the scan: a catalogue section swept along a straight axis.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub role: Role,
+    pub item: Item,
+    /// the start of the axis, in the cloud's local coordinates
+    pub start: P3,
+    /// unit direction of the axis
+    pub axis: P3,
+    /// unit direction of the section's x axis
+    pub xdir: P3,
+    pub length: f64,
+    pub rms: f64,
+    pub covered: f64,
+}
+
+impl Member {
+    pub fn describe(&self) -> String {
+        format!("{}  ·  {:.2} m  ·  ±{:.1} mm  ·  {:.0} %", self.item.name, self.length, self.rms * 1000.0, self.covered * 100.0)
+    }
+    /// Where the axis crosses `pl`, in the cut's own coordinates, if it runs across it within the element.
+    pub fn crossing(&self, pl: &Plane) -> Option<(P2, f64)> {
+        let n = [pl.n.x, pl.n.y, pl.n.z];
+        let along = dot(self.axis, n);
+        if along.abs() < 0.98 {
+            return None;
+        }
+        let o = [pl.origin.x, pl.origin.y, pl.origin.z];
+        let t = dot(sub(o, self.start), n) / along;
+        if t < -0.01 || t > self.length + 0.01 {
+            return None;
+        }
+        let p = sub(add(self.start, mul(self.axis, t)), o);
+        let (u, v) = ([pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z]);
+        // the section's x axis seen in the cut, flipped with the axis so the outline is not mirrored
+        let x = mul(self.xdir, along.signum());
+        Some(([dot(p, u), dot(p, v)], dot(x, v).atan2(dot(x, u))))
+    }
+}
+
+fn dot(a: P3, b: P3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn sub(a: P3, b: P3) -> P3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: P3, b: P3) -> P3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn mul(a: P3, k: f64) -> P3 {
+    a.map(|c| c * k)
+}
+fn rot(p: P2, a: f64) -> P2 {
+    let (s, c) = a.sin_cos();
+    [c * p[0] - s * p[1], s * p[0] + c * p[1]]
+}
+
+/// The section placed with `centre` and `angle` on the points `pts` (cut coordinates): squared distances cut at
+/// `tol`, and which outline stretches have points.
+fn evaluate(sec: &Section, pts: &[P2], centre: P2, angle: f64, tol: f64) -> Fit {
+    let per = sec.perimeter();
+    let bins = ((per / tol.max(0.005)).ceil() as usize).clamp(24, 2000);
+    let mut seen = vec![false; bins];
+    let o = sec.outline();
+    // arc length at each corner, to say where along the outline a closest point lies
+    let mut at = vec![0.0];
+    for i in 0..o.len() {
+        let (a, b) = (o[i], o[(i + 1) % o.len()]);
+        at.push(at[i] + (b[0] - a[0]).hypot(b[1] - a[1]));
+    }
+    let (mut loss, mut on, mut sq) = (0.0, 0usize, 0.0);
+    for &p in pts {
+        let q = rot([p[0] - centre[0], p[1] - centre[1]], -angle);
+        let c = sec.closest(q);
+        let d2 = (q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2);
+        loss += d2.min(tol * tol);
+        if d2 < tol * tol {
+            on += 1;
+            sq += d2;
+            let s = match sec {
+                Section::Circle { .. } => (c[1].atan2(c[0]) / std::f64::consts::TAU + 0.5) * per,
+                _ => {
+                    let i = (0..o.len()).find(|&i| {
+                        let (a, b) = (o[i], o[(i + 1) % o.len()]);
+                        let ab = [b[0] - a[0], b[1] - a[1]];
+                        ((c[0] - a[0]) * ab[1] - (c[1] - a[1]) * ab[0]).abs() < 1e-9 * (1.0 + ab[0].abs() + ab[1].abs()) && (c[0] - a[0]) * ab[0] + (c[1] - a[1]) * ab[1] >= -1e-12 && (c[0] - b[0]) * ab[0] + (c[1] - b[1]) * ab[1] <= 1e-12
+                    });
+                    i.map_or(0.0, |i| at[i] + (c[0] - o[i][0]).hypot(c[1] - o[i][1]))
+                }
+            };
+            seen[((s / per * bins as f64) as usize).min(bins - 1)] = true;
+        }
+    }
+    let covered = seen.iter().filter(|&&b| b).count() as f64 / bins as f64;
+    let n = pts.len().max(1) as f64;
+    Fit { centre, angle, rms: if on > 0 { (sq / on as f64).sqrt() } else { f64::INFINITY }, points: on, covered, loss: loss / (tol * tol * n), score: loss / (tol * tol * n) + (1.0 - covered) }
+}
+
+/// The points near `guess` that a section this size could touch.
+fn window(pts: &[P2], guess: P2, reach: f64) -> Vec<P2> {
+    pts.iter().copied().filter(|p| (p[0] - guess[0]).hypot(p[1] - guess[1]) <= reach).collect()
+}
+
+/// Lines the section up on the points around `guess`: tries it turned every 15 degrees, then moves and turns it
+/// onto the nearest points (iterative closest point) with a band that narrows down to `tol`.
+pub fn fit(sec: &Section, pts: &[P2], guess: P2, tol: f64) -> Option<Fit> {
+    let mut pts = window(pts, guess, 0.6 * sec.diag() + 3.0 * tol);
+    // shortcut: a dense cut is thinned to 3000 points for speed; enough for millimetres on one section
+    if pts.len() > 3000 {
+        let step = pts.len() / 3000 + 1;
+        pts = pts.into_iter().step_by(step).collect();
+    }
+    if pts.len() < 8 {
+        return None;
+    }
+    let mean = pts.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0] / pts.len() as f64, a[1] + p[1] / pts.len() as f64]);
+    let turns: Vec<f64> = match sec {
+        Section::Circle { .. } => vec![0.0],
+        Section::I { .. } | Section::Rect { .. } => (0..12).map(|k| k as f64 * 15f64.to_radians()).collect(),
+        _ => (0..24).map(|k| k as f64 * 15f64.to_radians()).collect(),
+    };
+    let mut best: Option<Fit> = None;
+    for start in [guess, mean] {
+        for &a0 in &turns {
+            let (mut c, mut a) = (start, a0);
+            let mut band = 0.25 * sec.diag();
+            for _ in 0..30 {
+                band = (band * 0.8).max(tol);
+                // pairs: the nearest outline point (section coordinates) and the scanned point
+                let (mut ps, mut qs) = (Vec::new(), Vec::new());
+                for &p in &pts {
+                    let q = rot([p[0] - c[0], p[1] - c[1]], -a);
+                    let k = sec.closest(q);
+                    if (q[0] - k[0]).hypot(q[1] - k[1]) < band {
+                        ps.push(k);
+                        qs.push(p);
+                    }
+                }
+                if ps.len() < 6 {
+                    break;
+                }
+                let m = ps.len() as f64;
+                let pc = ps.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / m, s[1] + p[1] / m]);
+                let qc = qs.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / m, s[1] + p[1] / m]);
+                // the turn that best maps the outline points onto the scan (2D Kabsch); a circle has none
+                if !matches!(sec, Section::Circle { .. }) {
+                    let (mut sxx, mut sxy) = (0.0, 0.0);
+                    for (p, q) in ps.iter().zip(&qs) {
+                        let (p, q) = ([p[0] - pc[0], p[1] - pc[1]], [q[0] - qc[0], q[1] - qc[1]]);
+                        sxx += p[0] * q[0] + p[1] * q[1];
+                        sxy += p[0] * q[1] - p[1] * q[0];
+                    }
+                    a = sxy.atan2(sxx);
+                }
+                let r = rot(pc, a);
+                c = [qc[0] - r[0], qc[1] - r[1]];
+            }
+            let f = evaluate(sec, &pts, c, a, tol);
+            if best.as_ref().map_or(true, |b| f.loss < b.loss) {
+                best = Some(f);
+            }
+        }
+    }
+    // ICP can settle one flange thickness off: search the neighbourhood on a grid, then on a finer one
+    let mut best = best?;
+    for (reach, step, turn) in [(0.04f64, 0.004f64, 2f64.to_radians()), (0.004, 0.0005, 0.3f64.to_radians())] {
+        let n = (reach / step).round() as i32;
+        let around = best.clone();
+        for i in -n..=n {
+            for j in -n..=n {
+                for k in -2..=2 {
+                    let f = evaluate(sec, &pts, [around.centre[0] + i as f64 * step, around.centre[1] + j as f64 * step], around.angle + k as f64 * turn / 2.0, tol);
+                    if f.loss < best.loss {
+                        best = f;
+                    }
+                }
+            }
+        }
+    }
+    Some(best).filter(|f| f.points >= 8)
+}
+
+/// The size of a family that fits the points best: each size is fitted and scored by its loss and coverage.
+pub fn fit_best(family: Family, pts: &[P2], guess: P2, tol: f64) -> Option<(Item, Fit)> {
+    family.items().into_iter().filter_map(|i| fit(&i.sec, pts, guess, tol).map(|f| (i, f))).min_by(|a, b| a.1.score.total_cmp(&b.1.score))
+}
+
+/// The circle the click is on (or inside): of the circles through three points near `guess`, the one with the most
+/// points within `tol` (RANSAC), then least squares on those points. For a pipe of any size; its diameter then picks
+/// the catalogue pipe.
+pub fn circle(pts: &[P2], guess: P2, reach: f64, tol: f64) -> Option<(P2, f64)> {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let mut near = window(pts, guess, reach);
+    if near.len() > 4000 {
+        let step = near.len() / 4000 + 1;
+        near = near.into_iter().step_by(step).collect();
+    }
+    if near.len() < 8 {
+        return None;
+    }
+    let through = |a: P2, b: P2, c: P2| -> Option<(P2, f64)> {
+        let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+        if d.abs() < 1e-12 {
+            return None;
+        }
+        let (a2, b2, c2) = (a[0] * a[0] + a[1] * a[1], b[0] * b[0] + b[1] * b[1], c[0] * c[0] + c[1] * c[1]);
+        let x = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d;
+        let y = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d;
+        Some(([x, y], (a[0] - x).hypot(a[1] - y)))
+    };
+    let count = |c: P2, r: f64| near.iter().filter(|p| ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < tol).count();
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut best: Option<(usize, P2, f64)> = None;
+    for _ in 0..3000 {
+        let (a, b, c) = (near[rng.gen_range(0..near.len())], near[rng.gen_range(0..near.len())], near[rng.gen_range(0..near.len())]);
+        let Some((c0, r)) = through(a, b, c) else { continue };
+        // a pipe in reach, with the click on its wall or inside it
+        if r < 2.0 * tol || r > reach || (guess[0] - c0[0]).hypot(guess[1] - c0[1]) > r + 3.0 * tol.max(0.02) {
+            continue;
+        }
+        let n = count(c0, r);
+        if best.map_or(true, |b| n > b.0) {
+            best = Some((n, c0, r));
+        }
+    }
+    let (_, mut c, mut r) = best?;
+    // least squares on the points of that circle: x² + y² + A x + B y + C = 0
+    for _ in 0..3 {
+        let on: Vec<P2> = near.iter().copied().filter(|p| ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < tol).collect();
+        if on.len() < 8 {
+            break;
+        }
+        let (mut m, mut rhs) = (nalgebra::Matrix3::<f64>::zeros(), nalgebra::Vector3::<f64>::zeros());
+        for p in &on {
+            let (x, y) = (p[0] - c[0], p[1] - c[1]);
+            let row = nalgebra::Vector3::new(x, y, 1.0);
+            m += row * row.transpose();
+            rhs -= row * (x * x + y * y);
+        }
+        let Some(s) = m.lu().solve(&rhs) else { break };
+        c = [c[0] - s.x / 2.0, c[1] - s.y / 2.0];
+        r = (s.x * s.x / 4.0 + s.y * s.y / 4.0 - s.z).max(0.0).sqrt();
+    }
+    Some((c, r))
+}
+
+/// How far the element whose section sits at `centre`/`angle` in the cut `pl` runs along the cut's normal: from the
+/// cut, both ways, while the scan keeps having points on the outline with gaps no longer than `gap`.
+pub fn extent(cloud: &Cloud, pl: &Plane, sec: &Section, centre: P2, angle: f64, tol: f64, gap: f64) -> Option<(f64, f64)> {
+    let step = 0.05;
+    let reach = 0.6 * sec.diag() + tol;
+    let (o, u, v, n) = ([pl.origin.x, pl.origin.y, pl.origin.z], [pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z], [pl.n.x, pl.n.y, pl.n.z]);
+    let mut hits: std::collections::HashMap<i64, u32> = Default::default();
+    for p in &cloud.points {
+        let d = sub(p.pos.map(|c| c as f64), o);
+        let q = [dot(d, u) - centre[0], dot(d, v) - centre[1]];
+        if q[0].abs() > reach || q[1].abs() > reach {
+            continue;
+        }
+        let q = rot(q, -angle);
+        let c = sec.closest(q);
+        if (q[0] - c[0]).hypot(q[1] - c[1]) < tol {
+            *hits.entry((dot(d, n) / step).floor() as i64).or_default() += 1;
+        }
+    }
+    let filled = |k: i64| hits.get(&k).copied().unwrap_or(0) >= 2;
+    let max_gap = (gap / step).ceil() as i64;
+    let walk = |dir: i64| {
+        let (mut k, mut last, mut empty) = (0i64, None, 0);
+        while empty <= max_gap && k.abs() < 20_000 {
+            if filled(k) {
+                last = Some(k);
+                empty = 0;
+            } else {
+                empty += 1;
+            }
+            k += dir;
+        }
+        last
+    };
+    let (lo, hi) = (walk(-1)?, walk(1)?);
+    Some((lo as f64 * step, (hi + 1) as f64 * step))
+}
+
+/// A member from a fit in the cut `pl`, running from `t0` to `t1` along the cut's normal.
+pub fn member(role: Role, item: Item, f: &Fit, pl: &Plane, t0: f64, t1: f64) -> Member {
+    let (o, u, v, n) = ([pl.origin.x, pl.origin.y, pl.origin.z], [pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z], [pl.n.x, pl.n.y, pl.n.z]);
+    let at = add(o, add(mul(u, f.centre[0]), mul(v, f.centre[1])));
+    let (s, c) = f.angle.sin_cos();
+    Member { role, item, start: add(at, mul(n, t0)), axis: n, xdir: add(mul(u, c), mul(v, s)), length: t1 - t0, rms: f.rms, covered: f.covered }
+}
+
+/// A wall clicked in a plan cut: the face nearest `guess` (a line through the points), the other face if the scan
+/// saw it, the thickness from the catalogue nearest to the measured one, and the length along the face.
+/// Returns the wall as a rectangle section (length across x, thickness across y) and its fit.
+pub fn wall(pts: &[P2], guess: P2, tol: f64) -> Option<(Item, Fit)> {
+    let near = window(pts, guess, 0.6);
+    if near.len() < 10 {
+        return None;
+    }
+    // the dominant line: the direction of most points within `tol` of a line through the nearest point
+    let start = *near.iter().min_by(|a, b| (a[0] - guess[0]).hypot(a[1] - guess[1]).total_cmp(&(b[0] - guess[0]).hypot(b[1] - guess[1])))?;
+    let along = |a: f64, p: P2, q: P2| (q[0] - p[0]) * a.cos() + (q[1] - p[1]) * a.sin();
+    let across = |a: f64, p: P2, q: P2| -(q[0] - p[0]) * a.sin() + (q[1] - p[1]) * a.cos();
+    let mut best = (0usize, 0.0);
+    for k in 0..360 {
+        let a = k as f64 * 0.5f64.to_radians();
+        let c = near.iter().filter(|&&q| across(a, start, q).abs() < tol).count();
+        if c > best.0 {
+            best = (c, a);
+        }
+    }
+    let mut a = best.1;
+    // refine the face: least squares line through its points
+    let face: Vec<P2> = near.iter().copied().filter(|&q| across(a, start, q).abs() < tol).collect();
+    let m = face.len() as f64;
+    let fc = face.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / m, s[1] + p[1] / m]);
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for p in &face {
+        let (x, y) = (p[0] - fc[0], p[1] - fc[1]);
+        (sxx, syy, sxy) = (sxx + x * x, syy + y * y, sxy + x * y);
+    }
+    a = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    // the face's extent along the line, over the whole cut, from the clicked spot while gaps stay under 0.3 m
+    let mut ts: Vec<f64> = pts.iter().filter(|&&q| across(a, fc, q).abs() < tol).map(|&q| along(a, fc, q)).collect();
+    ts.sort_by(f64::total_cmp);
+    let t_click = along(a, fc, guess);
+    let i = ts.partition_point(|&t| t < t_click).min(ts.len().saturating_sub(1));
+    let (mut lo, mut hi) = (i, i);
+    while lo > 0 && ts[lo] - ts[lo - 1] < 0.3 {
+        lo -= 1;
+    }
+    while hi + 1 < ts.len() && ts[hi + 1] - ts[hi] < 0.3 {
+        hi += 1;
+    }
+    let (t0, t1) = (ts[lo], ts[hi]);
+    if t1 - t0 < 0.3 {
+        return None;
+    }
+    // the other face: the strongest parallel line 5 to 70 cm away, over the same stretch
+    let mut offsets: Vec<f64> = pts
+        .iter()
+        .filter(|&&q| (t0..=t1).contains(&along(a, fc, q)))
+        .map(|&q| across(a, fc, q))
+        .filter(|d| d.abs() > 0.05 && d.abs() < 0.7)
+        .collect();
+    offsets.sort_by(f64::total_cmp);
+    let mut other = None;
+    let mut most = (t1 - t0) / 0.05 * 0.3; // a face, not a few stray points: at least a third of the length at 5 cm
+    for (j, &d) in offsets.iter().enumerate() {
+        let c = offsets[j..].iter().take_while(|&&e| e - d < 2.0 * tol).count() as f64;
+        if c > most {
+            most = c;
+            other = Some(d + tol);
+        }
+    }
+    // the side of the wall: towards the second face, else away from the click (the click is in the room)
+    let side = match other {
+        Some(d) => d.signum(),
+        None => -across(a, fc, guess).signum(),
+    };
+    let measured = other.map(|d| d.abs());
+    let items = Family::Wall.items();
+    let item = match measured {
+        Some(t) => items.into_iter().min_by(|x, y| {
+            let th = |i: &Item| if let Section::Rect { h, .. } = i.sec { (h - t).abs() } else { f64::INFINITY };
+            th(x).total_cmp(&th(y))
+        })?,
+        None => items.into_iter().find(|i| matches!(i.sec, Section::Rect { h, .. } if (h - 0.2).abs() < 1e-9))?,
+    };
+    let Section::Rect { h: thick, .. } = item.sec else { return None };
+    let len = t1 - t0;
+    let item = Item { name: item.name, sec: Section::Rect { w: len, h: thick } };
+    let (s, c) = a.sin_cos();
+    let mid = (t0 + t1) / 2.0;
+    let off = side * thick / 2.0;
+    let centre = [fc[0] + c * mid - s * off, fc[1] + s * mid + c * off];
+    let rms = (face.iter().map(|&q| across(a, fc, q).powi(2)).sum::<f64>() / m).sqrt();
+    let covered = (ts[lo..=hi].len() as f64 * 0.02 / len).min(1.0);
+    Some((item, Fit { centre, angle: a, rms, points: hi - lo + 1, covered, loss: 0.0, score: 0.0 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    /// Points on the outline of `sec` placed at `c`/`a`, only where the outline faces `view` (one scanner), with noise.
+    fn scan(sec: &Section, c: P2, a: f64, view: P2, noise: f64, rng: &mut StdRng) -> Vec<P2> {
+        let o = sec.outline();
+        let mut pts = Vec::new();
+        for i in 0..o.len() {
+            let (p, q) = (o[i], o[(i + 1) % o.len()]);
+            let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+            // the outward normal of a counter-clockwise edge
+            let nrm = [(q[1] - p[1]) / len, -(q[0] - p[0]) / len];
+            let nw = rot(nrm, a);
+            if nw[0] * view[0] + nw[1] * view[1] <= 0.1 {
+                continue;
+            }
+            for k in 0..(len / 0.004) as usize {
+                let t = k as f64 * 0.004 / len;
+                let w = rot([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t], a);
+                pts.push([c[0] + w[0] + rng.gen_range(-noise..noise), c[1] + w[1] + rng.gen_range(-noise..noise)]);
+            }
+        }
+        pts
+    }
+
+    #[test]
+    fn a_half_seen_heb_200_is_found_in_place_and_by_size() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let heb = Family::Heb.items();
+        let truth = heb.iter().find(|i| i.name == "HEB 200").unwrap();
+        let (c, a) = ([2.0, 1.0], 0.3);
+        let mut pts = scan(&truth.sec, c, a, [1.0, 0.6], 0.002, &mut rng);
+        // clutter around it
+        pts.extend((0..300).map(|_| [rng.gen_range(1.0..3.0), rng.gen_range(0.0..2.0)]));
+        let f = fit(&truth.sec, &pts, [2.05, 1.05], 0.008).unwrap();
+        assert!((f.centre[0] - c[0]).hypot(f.centre[1] - c[1]) < 0.004, "{f:?}");
+        let da = (f.angle - a).rem_euclid(std::f64::consts::PI);
+        assert!(da.min(std::f64::consts::PI - da) < 0.02, "{f:?}");
+        assert!(f.rms < 0.003);
+        let (item, _) = fit_best(Family::Heb, &pts, [2.05, 1.05], 0.008).unwrap();
+        assert_eq!(item.name, "HEB 200");
+    }
+
+    #[test]
+    fn a_channel_is_turned_the_right_way_round() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let upn = Family::Upn.items().into_iter().find(|i| i.name == "UPN 200").unwrap();
+        let (c, a) = ([0.0, 0.0], 2.0);
+        let mut pts = scan(&upn.sec, c, a, [0.0, 1.0], 0.001, &mut rng);
+        pts.extend(scan(&upn.sec, c, a, [0.0, -1.0], 0.001, &mut rng));
+        let f = fit(&upn.sec, &pts, [0.02, -0.03], 0.006).unwrap();
+        let da = (f.angle - a).rem_euclid(std::f64::consts::TAU);
+        assert!(da.min(std::f64::consts::TAU - da) < 0.02, "{f:?}");
+    }
+
+    #[test]
+    fn a_pipe_seen_from_one_side_gives_its_nominal_size() {
+        let mut rng = StdRng::seed_from_u64(9);
+        let d = 0.1683; // DN150
+        let pts: Vec<P2> = (0..400).map(|k| (k as f64 / 400.0 * 3.4 - 1.7).sin_cos()).map(|(s, c)| [5.0 + c * d / 2.0 + rng.gen_range(-0.0015..0.0015), 2.0 + s * d / 2.0 + rng.gen_range(-0.0015..0.0015)]).collect();
+        let (c, r) = circle(&pts, [5.05, 2.0], 0.4, 0.005).unwrap();
+        assert!((c[0] - 5.0).abs() < 0.003 && (c[1] - 2.0).abs() < 0.003, "{c:?}");
+        assert_eq!(super::super::catalog::nearest_pipe(2.0 * r).unwrap().name, "DN150");
+    }
+
+    #[test]
+    fn a_wall_with_both_faces_gets_its_thickness() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut pts = Vec::new();
+        for k in 0..1000 {
+            let x = k as f64 * 0.004;
+            pts.push([x, 0.0 + rng.gen_range(-0.002..0.002)]);
+            pts.push([x, 0.25 + rng.gen_range(-0.002..0.002)]);
+        }
+        let (item, f) = wall(&pts, [1.5, -0.3], 0.01).unwrap();
+        let Section::Rect { w, h } = item.sec else { panic!() };
+        assert!((h - 0.25).abs() < 1e-9, "{item:?}");
+        assert!((w - 4.0).abs() < 0.02, "{w}");
+        assert!((f.centre[1] - 0.125).abs() < 0.01, "{f:?}");
+    }
+}
+
+#[cfg(test)]
+mod on_a_real_scan {
+    use super::super::catalog::nearest_pipe;
+    use super::super::contour::{slice, Plane};
+    use super::super::detect::Shape;
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Cuts across each detected pipe of a local scan and places the catalogue pipe there by "clicking" next to it.
+    /// `cargo test --release real_scan -- --ignored --nocapture` with POINTLOOM_SCAN set to an .e57/.las file.
+    #[test]
+    #[ignore]
+    fn real_scan_pipes_placed_from_a_click() {
+        let Ok(path) = std::env::var("POINTLOOM_SCAN") else { return };
+        let never = AtomicBool::new(false);
+        let cloud = Cloud::load(&[path.into()], &never, &|_, _| {}).unwrap();
+        let d = super::super::detect(&cloud, super::super::Quality::Normal, &never, &|_, _| {}).unwrap();
+        for o in d.objects.iter() {
+            let Shape::Pipe { a, b, r } = o.shape else { continue };
+            let (a, b) = (a.map(|c| c as f64), b.map(|c| c as f64));
+            let ax = { let v = sub(b, a); let l = dot(v, v).sqrt(); mul(v, 1.0 / l) };
+            if ax[2].abs() > 0.3 { continue; }
+            let mid = mul(add(a, b), 0.5);
+            let ang = ax[1].atan2(ax[0]);
+            let n = [ang.cos(), ang.sin(), 0.0];
+            let pl = Plane::facade(ang.to_degrees(), dot(mid, n));
+            let pts: Vec<P2> = slice(&cloud, &pl, 0.025).iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+            let rel = sub(mid, [pl.origin.x, pl.origin.y, pl.origin.z]);
+            let at = [dot(rel, [pl.u.x, pl.u.y, pl.u.z]) + 0.6 * r as f64, dot(rel, [pl.v.x, pl.v.y, pl.v.z])];
+            let tol = 0.015;
+            let Some((c, rr)) = circle(&pts, at, 1.0, tol) else { println!("D{:.0}: no circle at the click", r * 2000.0); continue };
+            let it = nearest_pipe(2.0 * rr).unwrap_or(Item { name: format!("D{:.0}", 2000.0 * rr), sec: Section::Circle { d: 2.0 * rr } });
+            let Some(f) = fit(&it.sec, &pts, c, tol) else { continue };
+            let ext = extent(&cloud, &pl, &it.sec, f.centre, f.angle, tol, 0.5);
+            println!(
+                "detected D{:.0} len {:.2}  ->  {} (circle D{:.0})  rms {:.1} mm  covered {:.0} %  extent {:?}",
+                r * 2000.0,
+                dot(sub(b, a), ax),
+                it.name,
+                rr * 2000.0,
+                f.rms * 1000.0,
+                f.covered * 100.0,
+                ext.map(|(t0, t1)| format!("{:.2} m", t1 - t0))
+            );
+        }
+    }
+}

@@ -15,7 +15,7 @@ fn usage() -> &'static str {
 
   pointloom.exe [fișiere ...]                   deschide interfața
   pointloom.exe mesh <fișiere ...> -o <ieșire.obj|ply|stl> [opțiuni]
-  pointloom.exe detect <fișiere ...> -o <ieșire.dxf>   pereți, planșee, țevi ca desen DXF
+  pointloom.exe detect <fișiere ...> -o <ieșire.dxf|ifc>   pereți, planșee, uși, mobilier, țevi ca desen DXF sau model IFC
 
   --quality rapid|normal|fin    densitatea suprafeței (implicit normal)
   --solid                       solid închis (Poisson)
@@ -25,7 +25,7 @@ fn usage() -> &'static str {
 
   pointloom.exe [files ...]                     open the interface
   pointloom.exe mesh <files ...> -o <output.obj|ply|stl> [options]
-  pointloom.exe detect <files ...> -o <output.dxf>      walls, floors, pipes as a DXF drawing
+  pointloom.exe detect <files ...> -o <output.dxf|ifc>  walls, floors, doors, furniture, pipes as a DXF drawing or an IFC model
 
   --quality rapid|normal|fin    surface density (default normal)
   --solid                       closed solid (Poisson)
@@ -89,7 +89,11 @@ fn detect_cli(args: &[String]) -> anyhow::Result<()> {
         }
     }
     let all: Vec<_> = d.objects.iter().collect();
-    processing::dxf::write(&all, d.origin, &out)?;
+    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("ifc")) {
+        processing::ifc::write(&all, &[], d.origin, &out)?;
+    } else {
+        processing::dxf::write(&all, d.origin, &out)?;
+    }
     println!("{}", out.display());
     Ok(())
 }
