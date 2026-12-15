@@ -313,6 +313,34 @@ pub fn import(text: &str) -> Result<Vec<(String, usize)>, String> {
     Ok(out)
 }
 
+/// The families read from catalogue files: name and number of sizes.
+pub fn customs() -> Vec<(String, usize)> {
+    CUSTOM.read().unwrap().iter().map(|f| (f.0.to_string(), f.1.len())).collect()
+}
+
+/// Forgets a family read from a catalogue file; false when there is none of that name.
+pub fn remove_custom(name: &str) -> bool {
+    let mut all = CUSTOM.write().unwrap();
+    let n = all.len();
+    all.retain(|f| f.0 != name);
+    all.len() != n
+}
+
+/// Keeps the families read from files for the next start, as one file; the copies of single imports are removed
+/// (what they held is in memory by now), so that a family removed here does not come back.
+pub fn save_custom() -> std::io::Result<()> {
+    let Some(dir) = saved_dir() else { return Ok(()) };
+    std::fs::create_dir_all(&dir)?;
+    let own: Vec<Family> = Family::all().into_iter().filter(|f| matches!(f, Family::Custom(_))).collect();
+    for f in std::fs::read_dir(&dir)?.flatten() {
+        let _ = std::fs::remove_file(f.path());
+    }
+    if own.is_empty() {
+        return Ok(());
+    }
+    std::fs::write(dir.join("custom.csv"), to_csv(&own))
+}
+
 /// Where imported catalogue files are kept, so they are there at the next start.
 pub fn saved_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("pointloom").join("catalog"))
@@ -436,6 +464,14 @@ mod tests {
         assert!(import("family,name,shape,a,b,c,d\nW,W10x26,i,262,147,6.6,11.2\n").is_ok());
         let e = import("W,W10x26,i,262,147\n").unwrap_err();
         assert!(e.contains('1'), "{e}");
+    }
+
+    #[test]
+    fn a_family_can_be_removed_again() {
+        import("family;name;shape;a;b;c;d\nTo remove;X1;rect;100;50;;\n").unwrap();
+        assert!(customs().iter().any(|c| c.0 == "To remove" && c.1 == 1));
+        assert!(remove_custom("To remove") && !remove_custom("To remove"));
+        assert!(!customs().iter().any(|c| c.0 == "To remove"));
     }
 
     #[test]

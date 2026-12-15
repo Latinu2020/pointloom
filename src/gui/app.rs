@@ -11,6 +11,14 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// A stage of the chained extraction.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Pipes,
+    Steel,
+    Slabs,
+}
+
 enum Done {
     Cloud(Cloud),
     Mesh(Mesh, f32, f32),
@@ -53,6 +61,10 @@ pub struct App {
     adopt_pending: bool,
     /// the slabs were asked for while the detection was still to run
     slabs_pending: bool,
+    /// stages of a chained extraction still to run: pipes, steel, slabs (taken from the back)
+    chain: Vec<Stage>,
+    /// how many elements the chain started with
+    chain_from: Option<usize>,
     /// when the work was last saved by itself, and what was written
     autosaved: (f64, String),
     /// what the renderer holds of the modelled elements
@@ -115,6 +127,8 @@ impl App {
             project: None,
             adopt_pending: false,
             slabs_pending: false,
+            chain: Vec::new(),
+            chain_from: None,
             autosaved: (0.0, String::new()),
             solids: Vec::new(),
             contours: false,
@@ -229,6 +243,10 @@ impl App {
                     }
                     (self.modelling, self.contours) = (true, false);
                     self.extract_elements();
+                } else if self.shot.is_some() && std::env::var_os("POINTLOOM_CHAIN").is_some() {
+                    // tests: pipes, steel and slabs in a chain; POINTLOOM_CHAIN_OUT=<file> gets what it made
+                    (self.modelling, self.contours) = (true, false);
+                    self.extract_all();
                 } else if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
                     // tests: detect, take the pipes, join them
                     (self.modelling, self.contours) = (true, false);
@@ -264,6 +282,10 @@ impl App {
                 }
                 if std::mem::take(&mut self.adopt_pending) {
                     self.adopt();
+                    if self.chain_from.is_some() {
+                        self.model.auto_join();
+                        self.chain_next();
+                    }
                     if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
                         self.model.auto_join();
                         if let Ok(path) = std::env::var("POINTLOOM_REVIT") {
@@ -286,10 +308,15 @@ impl App {
             Ok(Done::Members(found)) => {
                 self.model.adopt_members(found);
                 self.message = self.model.said().to_string();
+                self.chain_next();
             }
             Ok(Done::Saved(p)) => self.message = tr!(format!("Salvat: {}", p.display()), format!("Saved: {}", p.display())),
-            Err(_) if stopped => self.message = tr!("Oprit", "Stopped").into(),
+            Err(_) if stopped => {
+                self.stop_chain();
+                self.message = tr!("Oprit", "Stopped").into();
+            }
             Err(e) => {
+                self.stop_chain();
                 self.message = format!("{e:#}");
                 self.failed = true;
             }
@@ -375,29 +402,91 @@ impl App {
         self.model.adopt(&d.objects, shift);
     }
 
+    /// Pipes (with their elbows and tees), then steel, then slabs, one stage after the other in the background.
+    fn extract_all(&mut self) {
+        if self.cloud.is_none() || self.job.is_some() {
+            return;
+        }
+        self.chain = vec![Stage::Slabs, Stage::Steel, Stage::Pipes];
+        self.chain_from = Some(self.model.members.len());
+        self.chain_next();
+    }
+
+    /// Starts the next stage of the chain; at its end says what was made.
+    fn chain_next(&mut self) {
+        use crate::processing::{catalog::Family, place};
+        let Some(stage) = self.chain.pop() else {
+            if let Some(from) = self.chain_from.take() {
+                let n = self.model.members.len().saturating_sub(from);
+                if let Ok(out) = std::env::var("POINTLOOM_CHAIN_OUT") {
+                    let roles: Vec<String> = self.model.members.iter().map(|m| format!("{:?} {} {:.2}", m.role, m.item.name, m.length)).collect();
+                    let _ = std::fs::write(out, format!("{n} new, {} fittings\n{}\n", self.model.fittings.len(), roles.join("\n")));
+                }
+                self.message = tr!(format!("Gata: {n} elemente noi (țevi, oțel, plăci). Verifică-le și corectează."), format!("Done: {n} new elements (pipes, steel, slabs). Check them and correct.")).into();
+            }
+            return;
+        };
+        let Some(cloud) = self.cloud.clone() else { return self.stop_chain() };
+        let mut b = self.model.batch();
+        match stage {
+            Stage::Pipes => {
+                if self.detection.is_none() {
+                    // the detection runs first; when it is done the pipes are taken and the chain goes on
+                    self.adopt_pending = true;
+                    return self.find();
+                }
+                self.adopt();
+                self.model.auto_join();
+                self.chain_next();
+            }
+            Stage::Steel => {
+                // the family chosen, when it is a steel one; else HEA, the most common
+                if matches!(b.family, Family::Pipe | Family::Wall | Family::Slab) {
+                    (b.family, b.size) = (Family::Hea, None);
+                }
+                self.run(move |cancel, say| {
+                    let keep = b.keep();
+                    let spec = place::Spec { family: b.family, size: b.size, axis: None, tol: b.tol, gap: b.gap, min_cover: 0.3, keep: &keep };
+                    Ok(Done::Members(place::steel(&cloud, &spec, &b.existing, cancel, say)))
+                });
+            }
+            Stage::Slabs => self.make_slabs(cloud, b),
+        }
+    }
+
+    fn stop_chain(&mut self) {
+        self.chain.clear();
+        self.chain_from = None;
+    }
+
+    /// The slabs of the detected floors, in the background (the detection runs first when it has not yet).
+    fn make_slabs(&mut self, cloud: Arc<Cloud>, b: super::model::Batch) {
+        use crate::processing::{detect::{Kind, Shape}, place};
+        let Some(d) = &self.detection else {
+            self.slabs_pending = true;
+            return self.find();
+        };
+        let shift = [0, 1, 2].map(|k| d.origin[k] - cloud.origin[k]);
+        let at: Vec<[f64; 3]> = d
+            .objects
+            .iter()
+            .filter(|o| o.kind == Kind::Floor)
+            .filter_map(|o| if let Shape::Plane { corners } = o.shape { Some(corners) } else { None })
+            .map(|c| [0, 1, 2].map(|k| c.iter().map(|q| q[k] as f64).sum::<f64>() / 4.0 + shift[k]))
+            .collect();
+        self.run(move |cancel, say| {
+            say(0.5, tr!("Fac plăcile din pardoseli", "Making slabs from the floors"));
+            Ok(Done::Members(place::slabs(&cloud, &at, b.tol, b.thick, &b.existing, &b.keep(), cancel)))
+        });
+    }
+
     /// Every steel profile of the chosen family, or the slabs of the detected floors, in the background.
     fn extract_elements(&mut self) {
-        use crate::processing::{catalog::Family, detect::{Kind, Shape}, place};
+        use crate::processing::{catalog::Family, place};
         let Some(cloud) = self.cloud.clone() else { return };
         let b = self.model.batch();
         if b.family == Family::Slab {
-            let Some(d) = &self.detection else {
-                self.slabs_pending = true;
-                return self.find();
-            };
-            let shift = [0, 1, 2].map(|k| d.origin[k] - cloud.origin[k]);
-            let at: Vec<[f64; 3]> = d
-                .objects
-                .iter()
-                .filter(|o| o.kind == Kind::Floor)
-                .filter_map(|o| if let Shape::Plane { corners } = o.shape { Some(corners) } else { None })
-                .map(|c| [0, 1, 2].map(|k| c.iter().map(|q| q[k] as f64).sum::<f64>() / 4.0 + shift[k]))
-                .collect();
-            self.run(move |cancel, say| {
-                say(0.5, tr!("Fac plăcile din pardoseli", "Making slabs from the floors"));
-                Ok(Done::Members(place::slabs(&cloud, &at, b.tol, b.thick, &b.existing, &b.keep(), cancel)))
-            });
-            return;
+            return self.make_slabs(cloud, b);
         }
         self.run(move |cancel, say| {
             let keep = b.keep();
@@ -719,13 +808,17 @@ impl App {
                     if ui.add_enabled_ui(idle, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Preia țevile detectate", icon::CUBE_FOCUS), format!("{}  Take the detected pipes", icon::CUBE_FOCUS))))).inner.clicked() {
                         self.adopt();
                     }
+                    ui.label(RichText::new(tr!("Țevi cu racorduri, apoi profile din familia aleasă (HEA dacă nu e una de oțel), apoi plăci. Fiecare etapă ocolește ce e deja modelat.", "Pipes with their fittings, then profiles of the chosen family (HEA when it is not a steel one), then slabs. Each stage leaves alone what is already modelled.")).size(12.0).color(p.dim));
+                    if ui.add_enabled_ui(idle, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Extrage tot în lanț", icon::MAGIC_WAND), format!("{}  Extract everything in a chain", icon::MAGIC_WAND))))).inner.clicked() {
+                        self.extract_all();
+                    }
                     {
                         use crate::processing::catalog::Family;
                         let f = self.model.family();
                         let (label, hint) = match f {
                             Family::Pipe => (None, ""),
                             Family::Wall => (None, ""),
-                            Family::Slab => (Some(tr!("Plăci din pardoselile detectate", "Slabs from the detected floors").to_string()), tr!("Fiecare pardoseală găsită devine o placă (grosimea aleasă mai sus, Auto = 20 cm). Conturul e dreptunghiul pardoselii văzute: o pardoseală în L va fi acoperită în plus.", "Each floor found becomes a slab (the thickness chosen above, Auto = 20 cm). The outline is the rectangle around the floor seen: an L-shaped floor is over-covered.")),
+                            Family::Slab => (Some(tr!("Plăci din pardoselile detectate", "Slabs from the detected floors").to_string()), tr!("Fiecare pardoseală găsită devine o placă (grosimea aleasă mai sus, Auto = 20 cm). Conturul e al pardoselii văzute, cu golurile mai mari de 0,5 m².", "Each floor found becomes a slab (the thickness chosen above, Auto = 20 cm). The outline is that of the floor seen, with openings over 0.5 m².")),
                             _ => (Some(format!("{}: {}", tr!("Extrage automat", "Extract automatically"), f.name())), tr!("Caută în tot norul profile din familia aleasă mai sus (mărimea cea mai potrivită din familie, sau cea aleasă). Rulează în fundal; țevile preluate înainte sunt ocolite. Verifică rezultatul: HEA, HEB și IPE de aceeași înălțime diferă doar prin câțiva mm la talpă.", "Looks through the whole scan for profiles of the family chosen above (the best fitting size of the family, or the one chosen). Runs in the background; pipes taken before are left alone. Check the result: HEA, HEB and IPE of one depth differ only a few mm in the flange.")),
                         };
                         if let Some(label) = label {

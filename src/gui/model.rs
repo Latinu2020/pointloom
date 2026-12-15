@@ -674,6 +674,29 @@ impl Modeller {
             }
         });
 
+        // the families imported: each can be removed again
+        let mine = catalog::customs();
+        if !mine.is_empty() {
+            let mut gone = None;
+            ui.collapsing(tr!(format!("Cataloagele mele · {}", mine.len()), format!("My catalogues · {}", mine.len())), |ui| {
+                for (name, n) in &mine {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{name}  ·  {n} {}", tr!("mărimi", "sizes"))).size(12.5));
+                        if ui.small_button(icon::TRASH).on_hover_text(tr!("Scoate familia din catalog", "Remove the family from the catalogue")).clicked() {
+                            gone = Some(name.clone());
+                        }
+                    });
+                }
+            });
+            if let Some(name) = gone {
+                catalog::remove_custom(&name);
+                let _ = catalog::save_custom();
+                // the family picked may have been the one removed, or may have moved up the list
+                self.choose(Family::Pipe);
+                self.said = tr!(format!("Familia „{name}” scoasă din catalog."), format!("Family “{name}” removed from the catalogue.")).into();
+            }
+        }
+
         Self::step(ui, p, "2", tr!("Direcția elementului", "Element direction"));
         Self::choice(ui, p, &mut self.dir, &[(Dir::Auto, "Auto"), (Dir::X, "X"), (Dir::Y, "Y"), (Dir::Z, tr!("Z · vertical", "Z · vertical"))]);
         ui.label(RichText::new(tr!("Auto: direcția se citește din forma punctelor din jurul clicului.", "Auto: the direction is read from the shape of the points around the click.")).size(12.0).color(p.dim));
@@ -713,9 +736,7 @@ impl Modeller {
         };
         self.said = match catalog::import(&text) {
             Ok(got) => {
-                if let (Some(dir), Some(name)) = (catalog::saved_dir(), path.file_name()) {
-                    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(name), &text));
-                }
+                let _ = catalog::save_custom();
                 let list: Vec<String> = got.iter().map(|(f, n)| format!("{f} ({n})")).collect();
                 tr!(format!("Adăugat în catalog: {}", list.join(", ")), format!("Added to the catalogue: {}", list.join(", ")))
             }
