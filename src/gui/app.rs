@@ -478,8 +478,12 @@ impl App {
         std::fs::write(path, text).map_err(|e| e.to_string())?;
         let script = path.with_file_name("pointloom_to_revit.py");
         std::fs::write(&script, include_str!("../../scripts/pointloom_to_revit.py")).map_err(|e| e.to_string())?;
+        // the graph opens in Dynamo with the path to the data file already filled in (a path in a DesignScript string
+        // takes forward slashes; the JSON only needs the quote and backslash escaped, which that avoids)
+        let graph = include_str!("../../scripts/pointloom_to_revit.dyn").replace("@@DATA@@", &path.display().to_string().replace('\\', "/").replace('"', ""));
+        std::fs::write(path.with_file_name("pointloom_to_revit.dyn"), graph).map_err(|e| e.to_string())?;
         let extra = if notes.is_empty() { String::new() } else { format!(" · {}", notes.join("; ")) };
-        Ok(format!("{}{extra}", tr!(format!("Revit: {} și scriptul pointloom_to_revit.py salvate", path.display()), format!("Revit: {} and the script pointloom_to_revit.py saved", path.display()))))
+        Ok(format!("{}{extra}", tr!(format!("Revit: {}, scriptul pointloom_to_revit.py și graficul pointloom_to_revit.dyn salvate", path.display()), format!("Revit: {}, the script pointloom_to_revit.py and the graph pointloom_to_revit.dyn saved", path.display()))))
     }
 
     fn save_revit(&mut self) {
