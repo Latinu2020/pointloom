@@ -1,8 +1,9 @@
 //! The modelled elements as a text file for the Dynamo script that builds them in Revit as native elements: pipes,
-//! pipe fittings, beams and columns. Revit makes its own elbows and tees, so the file holds what it needs for that:
+//! pipe fittings, beams, columns, walls and slabs. Revit makes its own elbows and tees, so the file holds what it needs for that:
 //! straight pipes whose ends meet at the corner of an elbow, the run of a tee split in two at the branch, and a list
 //! of joints. Coordinates are metres from the base point (the scan's origin, given in survey coordinates), so that
 //! large survey numbers never reach Revit.
+use super::catalog::Section;
 use super::fit::{ports, Fitting, Member, Role};
 
 type P3 = [f64; 3];
@@ -116,27 +117,34 @@ pub fn write(members: &[Member], fittings: &[Fitting], origin: P3) -> (String, V
             Joint::Tee { run, branch } => format!("tee\t{}\t{}\t{}\t{}\n", run[0], run[1], branch.0, branch.1),
         };
     }
-    let mut skipped = 0;
     for (i, m) in members.iter().enumerate() {
-        let role = match m.role {
-            Role::Beam => "beam",
-            Role::Column => "column",
-            Role::Pipe => continue,
-            _ => {
-                skipped += 1;
-                continue;
+        let name = m.item.name.replace(['\t', '\n'], " ");
+        let along = |t: f64| [0, 1, 2].map(|k| m.start[k] + m.axis[k] * t);
+        match m.role {
+            Role::Pipe => {}
+            Role::Beam | Role::Column => {
+                let (shape, mut v) = m.item.sec.row();
+                v.resize(4, 0.0);
+                let role = if m.role == Role::Beam { "beam" } else { "column" };
+                let sizes: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+                out += &format!("frame\t{i}\t{role}\t{name}\t{shape}\t{}\t{}\t{}\n", sizes.join("\t"), at(m.start), at(along(m.length)));
+                out += &format!("xdir\t{i}\t{:.6}\t{:.6}\t{:.6}\n", m.xdir[0], m.xdir[1], m.xdir[2]);
             }
-        };
-        let (shape, mut v) = m.item.sec.row();
-        v.resize(4, 0.0);
-        let end = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
-        let sizes: Vec<String> = v.iter().map(|x| x.to_string()).collect();
-        out += &format!("frame\t{i}\t{role}\t{}\t{shape}\t{}\t{}\t{}\n", m.item.name.replace(['\t', '\n'], " "), sizes.join("\t"), at(m.start), at(end));
-        out += &format!("xdir\t{i}\t{:.6}\t{:.6}\t{:.6}\n", m.xdir[0], m.xdir[1], m.xdir[2]);
-    }
-    let mut notes = notes;
-    if skipped > 0 {
-        notes.push(format!("{skipped} wall/slab elements are not in the Revit file (IFC has them)"));
+            // a wall stands on its start: the section's length across x, its thickness across y, the axis up
+            Role::Wall => {
+                let Section::Rect { w: len, h: thick } = m.item.sec else { continue };
+                let (a, b) = ([0, 1, 2].map(|k| m.start[k] - m.xdir[k] * len / 2.0), [0, 1, 2].map(|k| m.start[k] + m.xdir[k] * len / 2.0));
+                out += &format!("wall\t{i}\t{name}\t{:.1}\t{:.4}\t{}\t{}\n", thick * 1000.0, m.length, at(a), at(b));
+            }
+            // a slab lies along its axis (length) and across xdir (width), its start in the middle of the thickness
+            Role::Slab => {
+                let Section::Rect { w: wid, h: thick } = m.item.sec else { continue };
+                let top = [0.0, 0.0, thick / 2.0];
+                let corner = |t: f64, s: f64| [0, 1, 2].map(|k| m.start[k] + m.axis[k] * t + m.xdir[k] * s + top[k]);
+                let c = [corner(0.0, -wid / 2.0), corner(m.length, -wid / 2.0), corner(m.length, wid / 2.0), corner(0.0, wid / 2.0)];
+                out += &format!("slab\t{i}\t{name}\t{:.1}\t{}\t{}\t{}\t{}\n", thick * 1000.0, at(c[0]), at(c[1]), at(c[2]), at(c[3]));
+            }
+        }
     }
     (out, notes)
 }
@@ -179,6 +187,20 @@ mod tests {
         // both ends are on the same point, where the axes cross (x = 0.05, where the second pipe runs)
         let (ea, eb) = (pipes[a.0].ends[a.1], pipes[b.0].ends[b.1]);
         assert!(d(ea, eb) < 1e-9 && d(ea, [0.05, 0.0, 0.0]) < 1e-9, "{ea:?} {eb:?}");
+    }
+
+    #[test]
+    fn walls_and_slabs_get_their_rows() {
+        use crate::processing::catalog::{Item, Section};
+        let wall = Member { role: Role::Wall, item: Item { name: "Wall 200".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [2.0, 1.0, 0.0], axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: 3.0, rms: 0.0, covered: 1.0 };
+        let slab = Member { role: Role::Slab, item: Item { name: "Slab 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0 };
+        let (text, notes) = write(&[wall, slab], &[], [0.0; 3]);
+        assert!(notes.is_empty(), "{notes:?}");
+        let rows: Vec<&str> = text.lines().collect();
+        // the wall's line runs 2 m either side of its middle at the base, 3 m high, 200 mm thick
+        assert_eq!(rows[2], "wall\t0\tWall 200\t200.0\t3.0000\t0.00000\t1.00000\t0.00000\t4.00000\t1.00000\t0.00000");
+        // the slab's top outline is 0.1 m above its start, 5 m long and 4 m wide
+        assert!(rows[3].starts_with("slab\t1\tSlab 20 cm\t200.0\t0.00000\t4.00000\t0.00000\t5.00000\t4.00000\t0.00000\t5.00000\t0.00000\t0.00000\t0.00000\t0.00000\t0.00000"), "{}", rows[3]);
     }
 
     #[test]

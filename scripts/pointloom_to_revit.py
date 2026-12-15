@@ -2,7 +2,7 @@
 # Pointloom -> Revit: builds NATIVE pipes, pipe fittings, beams and columns from the file made by
 # Pointloom (Export > Revit). IronPython 2.7 (Dynamo 2.x); also runs in CPython 3 Dynamo.
 #
-# WHAT IT DOES: it MODIFIES the open model. It creates pipes, elbows, tees, beams and columns. Nothing is deleted.
+# WHAT IT DOES: it MODIFIES the open model. It creates pipes, elbows, tees, beams, columns, walls and slabs. Nothing is deleted.
 # Undo with Ctrl+Z (one transaction). Needs a Revit project with a pipe type, a piping system type and a level
 # (start from a Mechanical/Plumbing template; the Architectural template has none).
 #
@@ -21,6 +21,7 @@ clr.AddReference('RevitAPI')
 from Autodesk.Revit.DB import *
 from Autodesk.Revit.DB.Plumbing import Pipe, PipeType, PipingSystemType
 from Autodesk.Revit.DB.Structure import StructuralType
+from System.Collections.Generic import List
 clr.AddReference('RevitAPIUI')
 from Autodesk.Revit.UI import *
 import math, io
@@ -37,7 +38,7 @@ def parse(text):
     rows = [l.rstrip("\r\n").split("\t") for l in text.splitlines() if l.strip()]
     if not rows or rows[0][:2] != ["pointloom-revit", "1"]:
         raise ValueError("not a Pointloom Revit file (first line should be: pointloom-revit<TAB>1)")
-    out = {"base": [0.0, 0.0, 0.0], "pipes": {}, "elbows": [], "tees": [], "frames": {}}
+    out = {"base": [0.0, 0.0, 0.0], "pipes": {}, "elbows": [], "tees": [], "frames": {}, "walls": [], "slabs": []}
     for n, r in enumerate(rows[1:], 2):
         try:
             k = r[0]
@@ -54,6 +55,12 @@ def parse(text):
                 out["frames"][int(r[1])] = {"role": r[2], "name": r[3], "shape": r[4],
                                             "sizes": [float(v) for v in r[5:9]],
                                             "a": [float(v) for v in r[9:12]], "b": [float(v) for v in r[12:15]]}
+            elif k == "wall":
+                out["walls"].append({"name": r[2], "thick": float(r[3]), "height": float(r[4]),
+                                     "a": [float(v) for v in r[5:8]], "b": [float(v) for v in r[8:11]]})
+            elif k == "slab":
+                out["slabs"].append({"name": r[2], "thick": float(r[3]),
+                                     "corners": [[float(v) for v in r[4 + 3 * j:7 + 3 * j]] for j in range(4)]})
             elif k == "xdir":
                 out["frames"][int(r[1])]["xdir"] = [float(v) for v in r[2:5]]
             else:
@@ -102,6 +109,52 @@ def find_symbol(category, name):
     return None
 
 
+def generic_symbol(category, fr):
+    """No family is called like the profile: take the first family type of the category, duplicate it under the profile's
+    name and, where it has width and depth parameters (b, h), give it the profile's outer size. The shape is then a
+    rectangle: load the real profile family and run again for the true shape."""
+    base = None
+    for s in FilteredElementCollector(doc).OfClass(FamilySymbol).OfCategory(category).ToElements():
+        base = s
+        break
+    if base is None:
+        return None, "no structural family of this kind is loaded in the project (Insert > Load Family > Structural)"
+    name = "Pointloom " + fr["name"]
+    for s in FilteredElementCollector(doc).OfClass(FamilySymbol).OfCategory(category).ToElements():
+        if s.Name == name:
+            return s, None
+    sym = base.Duplicate(name)
+    if not sym.IsActive:
+        sym.Activate()
+        doc.Regenerate()
+    sz = fr["sizes"]  # mm: I and U: h, b; L: h, b; rectangle and box: w, h; circle/tube: d
+    h, b = (sz[0], sz[1]) if fr["shape"] in ("i", "u", "l") else ((sz[1], sz[0]) if fr["shape"] in ("rect", "box") else (sz[0], sz[0]))
+    for names, val in ((("h", "Height", "d", "Depth"), h), (("b", "Width", "bf"), b)):
+        for n in names:
+            p = sym.LookupParameter(n)
+            if p is not None and not p.IsReadOnly and p.StorageType == StorageType.Double:
+                p.Set(val / 304.8)
+                break
+    return sym, "generic type '%s' (rectangle %.0f x %.0f mm) - the real profile family is not loaded" % (name, b, h)
+
+
+def single_layer_type(types, name, thick_mm):
+    """A wall or floor type of this thickness: the first type, duplicated, its one layer resized (a multi-layer type is
+    left as it is and the real thickness is reported)."""
+    base = types[0]
+    full = "Pointloom %s %.0f" % (name, thick_mm)
+    for t in types:
+        if t.Name == full:
+            return t, None
+    t = base.Duplicate(full)
+    cs = t.GetCompoundStructure()
+    if cs is not None and cs.LayerCount == 1:
+        cs.SetLayerWidth(0, thick_mm / 304.8)
+        t.SetCompoundStructure(cs)
+        return t, None
+    return t, "type '%s' has several layers: thickness not set to %.0f mm" % (base.Name, thick_mm)
+
+
 def section_angle(a, b, xdir, vertical):
     """Cross-section rotation (radians) from the file's section direction. ydir = axis x xdir is the section's 'up'.
     Beams start with 'up' = world Z; columns start with 'up' = world Y. CHECK the first beam/column in Revit."""
@@ -138,16 +191,18 @@ try:
     levels = sorted(FilteredElementCollector(doc).OfClass(Level).ToElements(), key=lambda l: l.Elevation)
     level = [l for l in levels if l.Name == level_name][0] if level_name and [l for l in levels if l.Name == level_name] else (levels[0] if levels else None)
     need_pipes = len(model["pipes"]) > 0
-    problems = [e for e in (e1, e2) if e] if need_pipes else []
-    if need_pipes and level is None:
-        problems.append("no level in the project")
+    # no pipe type or system: the pipes are skipped (said in the report), the rest is still built
+    pipe_problems = [e for e in (e1, e2) if e] if need_pipes else []
+    problems = ["no level in the project"] if level is None else []
+    if pipe_problems:
+        report.append("PIPES SKIPPED: " + "; ".join(pipe_problems))
     if problems:
         report.append("NOTHING CREATED: " + "; ".join(problems))
     else:
         TransactionManager.Instance.EnsureInTransaction(doc)
         made = {}
         # 1. straight pipes
-        for i, p in sorted(model["pipes"].items()):
+        for i, p in sorted(model["pipes"].items() if not pipe_problems else []):
             try:
                 pipe = Pipe.Create(doc, system.Id, pipe_type.Id, level.Id, pt(p["a"], shift), pt(p["b"], shift))
                 # Revit's diameter is the NOMINAL size (DN); the file also has the outer diameter for non-DN pipes
@@ -186,8 +241,12 @@ try:
             column = fr["role"] == "column"
             sym = find_symbol(BuiltInCategory.OST_StructuralColumns if column else BuiltInCategory.OST_StructuralFraming, fr["name"])
             if sym is None:
-                report.append("%s %s: no family type with this name; load it and run again" % (fr["role"], fr["name"]))
-                continue
+                sym, note = generic_symbol(BuiltInCategory.OST_StructuralColumns if column else BuiltInCategory.OST_StructuralFraming, fr)
+                if sym is None:
+                    report.append("%s %s: %s" % (fr["role"], fr["name"], note))
+                    continue
+                if note not in report:
+                    report.append("%s %s: %s" % (fr["role"], fr["name"], note))
             try:
                 if not sym.IsActive:
                     sym.Activate()
@@ -210,6 +269,49 @@ try:
             except Exception as e:
                 report.append("%s %s not created: %s" % (fr["role"], fr["name"], e))
         report.append("beams and columns created: %d of %d" % (nf, len(model["frames"])))
+        # 5. walls: a line at the base, the height, the thickness
+        nw = 0
+        wall_types = list(FilteredElementCollector(doc).OfClass(WallType).ToElements())
+        for w in model["walls"]:
+            try:
+                wt, note = single_layer_type(wall_types, "wall", w["thick"]) if wall_types else (None, "no wall type in the project")
+                if wt is None:
+                    report.append("wall: " + note)
+                    break
+                if note:
+                    report.append("wall: " + note)
+                a, b = pt(w["a"], shift), pt(w["b"], shift)
+                wall = Wall.Create(doc, Line.CreateBound(XYZ(a.X, a.Y, a.Z), XYZ(b.X, b.Y, a.Z)), wt.Id, level.Id, w["height"] * FEET, a.Z - level.Elevation, False, False)
+                nw += 1
+            except Exception as e:
+                report.append("wall not created: %s" % e)
+        report.append("walls created: %d of %d" % (nw, len(model["walls"])))
+        # 6. slabs: the top outline at its height (Revit 2022 and later)
+        ns = 0
+        floor_types = list(FilteredElementCollector(doc).OfClass(FloorType).ToElements())
+        for sl in model["slabs"]:
+            try:
+                ft, note = single_layer_type(floor_types, "slab", sl["thick"]) if floor_types else (None, "no floor type in the project")
+                if ft is None:
+                    report.append("slab: " + note)
+                    break
+                if note:
+                    report.append("slab: " + note)
+                pts = [pt(c, shift) for c in sl["corners"]]
+                z = pts[0].Z
+                loop = CurveLoop()
+                for j in range(4):
+                    p0, p1 = pts[j], pts[(j + 1) % 4]
+                    loop.Append(Line.CreateBound(XYZ(p0.X, p0.Y, z), XYZ(p1.X, p1.Y, z)))
+                floor = Floor.Create(doc, List[CurveLoop]([loop]), ft.Id, level.Id)
+                # Floor.Create puts the top on the level: lift it to the scanned height
+                lift = floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)
+                if lift is not None and not lift.IsReadOnly:
+                    lift.Set(z - level.Elevation)
+                ns += 1
+            except Exception as e:
+                report.append("slab not created: %s" % e)
+        report.append("slabs created: %d of %d" % (ns, len(model["slabs"])))
         TransactionManager.Instance.TransactionTaskDone()
 except Exception as e:
     try:
