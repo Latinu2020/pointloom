@@ -45,6 +45,10 @@ pub struct App {
     modelling: bool,
     model: super::model::Modeller,
     sbox: super::sbox::SectionBox,
+    /// a project opened from a file, applied once its scans are loaded
+    project: Option<String>,
+    /// when the work was last saved by itself, and what was written
+    autosaved: (f64, String),
     /// what the renderer holds of the modelled elements
     solids: Vec<super::render::Solid>,
     /// the contour window instead of the 3D view
@@ -100,6 +104,8 @@ impl App {
             modelling: false,
             model: Default::default(),
             sbox: Default::default(),
+            project: None,
+            autosaved: (0.0, String::new()),
             solids: Vec::new(),
             contours: false,
             detection: None,
@@ -168,6 +174,20 @@ impl App {
                 self.renderer.lock().unwrap().set_cloud(c.clone());
                 self.model.clear();
                 self.sbox.set(false, [0.0; 3], [0.0; 3]);
+                // the work on this scan: from the project being opened, else from the last time it was open
+                let saved = self.project.take().or_else(|| crate::processing::project::autosave_path(&self.files).and_then(|p| std::fs::read_to_string(p).ok()));
+                self.autosaved = (0.0, String::new());
+                if let Some(text) = saved {
+                    match crate::processing::project::load(&text, c.origin) {
+                        Ok(pr) if !pr.members.is_empty() || !pr.fittings.is_empty() => {
+                            (self.model.members, self.model.fittings) = (pr.members, pr.fittings);
+                            self.autosaved.1 = text;
+                            self.message = tr!(format!("{} · {} elemente modelate recuperate", self.message, self.model.members.len()), format!("{} · {} modelled elements restored", self.message, self.model.members.len()));
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.message = e,
+                    }
+                }
                 // tests: POINTLOOM_PICK=x,y,z places the chosen element at that point of the scan
                 if let (true, Ok(at)) = (self.shot.is_some(), std::env::var("POINTLOOM_PICK")) {
                     let v: Vec<f32> = at.split(',').filter_map(|s| s.parse().ok()).collect();
@@ -317,6 +337,52 @@ impl App {
     }
 
     /// The IFC model: from the Modelling tab only the elements placed there, elsewhere the detected objects too.
+    fn project(&self, origin: [f64; 3]) -> String {
+        let p = crate::processing::project::Project { files: self.files.clone(), members: self.model.members.clone(), fittings: self.model.fittings.clone() };
+        crate::processing::project::save(&p, origin)
+    }
+
+    /// Writes the work to its autosave file every few seconds when it changed, so nothing is lost.
+    fn autosave(&mut self, now: f64) {
+        let Some(c) = self.cloud.as_ref().filter(|_| self.job.is_none() && now - self.autosaved.0 > 2.0) else { return };
+        self.autosaved.0 = now;
+        let text = self.project(c.origin);
+        if text == self.autosaved.1 {
+            return;
+        }
+        if let Some(path) = crate::processing::project::autosave_path(&self.files) {
+            let ok = path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, &text).is_ok();
+            if ok {
+                self.autosaved.1 = text;
+            }
+        }
+    }
+
+    fn save_project(&mut self) {
+        let Some(c) = &self.cloud else { return };
+        let text = self.project(c.origin);
+        if let Some(path) = rfd::FileDialog::new().add_filter(tr!("Proiect Pointloom", "Pointloom project"), &["pointloom"]).set_file_name("proiect.pointloom").save_file() {
+            self.message = match std::fs::write(&path, text) {
+                Ok(()) => tr!(format!("Proiect salvat: {}", path.display()), format!("Project saved: {}", path.display())),
+                Err(e) => e.to_string(),
+            };
+        }
+    }
+
+    fn open_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter(tr!("Proiect Pointloom", "Pointloom project"), &["pointloom"]).pick_file() else { return };
+        let read = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| crate::processing::project::load(&t, [0.0; 3]).map(|p| (t, p.files)));
+        match read {
+            Ok((_, files)) if files.is_empty() => self.message = tr!("Proiectul nu are scanări.", "The project has no scans.").into(),
+            Ok((text, files)) => {
+                self.files = files;
+                self.project = Some(text);
+                self.load();
+            }
+            Err(e) => self.message = e,
+        }
+    }
+
     fn save_ifc(&mut self) {
         let Some(origin) = self.cloud.as_ref().map(|c| c.origin) else { return };
         let objects: Vec<_> = self.detection.iter().filter(|_| !self.modelling).flat_map(|d| d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned()).collect();
@@ -372,6 +438,20 @@ impl App {
                 if ui.button(tr!(format!("{}  Deschide scanare", icon::FOLDER_OPEN), format!("{}  Open scan", icon::FOLDER_OPEN))).on_hover_text("Ctrl+O").clicked() {
                     self.open();
                 }
+                ui.add_enabled_ui(self.job.is_none(), |ui| {
+                    ui.menu_button(tr!(format!("{}  Proiect", icon::FLOPPY_DISK), format!("{}  Project", icon::FLOPPY_DISK)), |ui| {
+                        if ui.add_enabled(self.cloud.is_some(), egui::Button::new(tr!("Salvează proiectul…", "Save the project…")).shortcut_text("Ctrl+S")).clicked() {
+                            ui.close_menu();
+                            self.save_project();
+                        }
+                        if ui.button(tr!("Deschide proiect…", "Open a project…")).clicked() {
+                            ui.close_menu();
+                            self.open_project();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new(tr!("Lucrul se salvează singur la fiecare schimbare\nși revine când redeschizi aceeași scanare.", "Your work saves itself on every change\nand comes back when you open the same scan.")).size(12.0).color(p.dim));
+                    });
+                });
                 ui.add_enabled_ui((self.mesh.is_some() || self.detection.is_some() || !self.model.members.is_empty()) && self.job.is_none(), |ui| {
                     ui.menu_button(tr!(format!("{}  Exportă", icon::EXPORT), format!("{}  Export", icon::EXPORT)), |ui| {
                         for (ext, what) in [("obj", tr!("OBJ  ·  Blender, 3ds Max, ReCap", "OBJ  ·  Blender, 3ds Max, ReCap")), ("ply", "PLY  ·  MeshLab, CloudCompare"), ("stl", tr!("STL  ·  imprimare 3D, CAD", "STL  ·  3D printing, CAD"))] {
@@ -481,14 +561,38 @@ impl App {
                 if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Adaugă fișiere", icon::PLUS), format!("{}  Add files", icon::PLUS)))).clicked() {
                     self.open();
                 }
+                let mut reload = false;
                 if let Some(c) = &self.cloud {
                     row(ui, &p, tr!("Puncte", "Points"), &thousands(c.total));
                     if (c.points.len() as u64) < c.total {
                         row(ui, &p, tr!("Folosite", "Used"), &thousands(c.points.len() as u64));
                     }
                     let d: [f32; 3] = std::array::from_fn(|k| c.max[k] - c.min[k]);
+                    let max = &crate::processing::cloud::MAX_POINTS;
+                    let now = max.load(Ordering::Relaxed);
+                    let mut want = now;
+                    let name = |n: u64| if n == u64::MAX { tr!("toate punctele", "every point").to_string() } else { format!("{} mil.", n / 1_000_000) };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr!("Densitate", "Density")).color(p.dim));
+                        egui::ComboBox::from_id_salt("density").selected_text(name(now)).show_ui(ui, |ui| {
+                            for n in [8_000_000, 20_000_000, 40_000_000, 80_000_000, u64::MAX] {
+                                ui.selectable_value(&mut want, n, name(n));
+                            }
+                        })
+                        .response
+                        .on_hover_text(tr!("Câte puncte se încarcă. Mai multe = detalii fine la recunoaștere și modelare, dar mai multă memorie (≈ 20 MB / milion) și calcul mai lent.", "How many points are loaded. More = finer detail for recognition and modelling, but more memory (≈ 20 MB per million) and slower work."));
+                    });
+                    if want != now {
+                        max.store(want, Ordering::Relaxed);
+                        reload = true;
+                    }
                     row(ui, &p, tr!("Dimensiuni", "Size"), &format!("{:.1} × {:.1} × {:.1} m", d[0], d[1], d[2]));
                     row(ui, &p, tr!("Culoare", "Colour"), if c.colourful { "RGB" } else if c.has_rgb { tr!("tonuri de gri", "greyscale") } else { tr!("fără", "none") });
+                }
+                if reload && self.job.is_none() {
+                    // reloads the scan; the modelled elements come back from the autosave
+                    self.autosave(f64::INFINITY);
+                    self.load();
                 }
                 gap(ui);
                 if self.modelling {
@@ -878,6 +982,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Writes the last changes before the window closes.
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.autosave(f64::INFINITY);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
         if self.job.is_some() {
@@ -891,8 +1000,11 @@ impl eframe::App for App {
             self.open();
         }
         if save && self.job.is_none() {
-            self.save("obj");
+            self.save_project();
         }
+        self.autosave(ctx.input(|i| i.time));
+        // a quiet tick, so the last change is written even when nothing moves
+        ctx.request_repaint_after(std::time::Duration::from_secs(3));
         if fit {
             self.scene.cam.fit(self.core[0], self.core[1]);
         }

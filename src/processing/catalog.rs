@@ -223,8 +223,23 @@ pub const CSV_HEADER: &str = "family;name;shape;a;b;c;d";
 const CSV_HELP: &str = "# shape: circle(d) tube(d,t) i(h,b,tw,tf) u(h,b,tw,tf) l(h,b,t) rect(h,b) box(h,b,t); sizes in mm";
 
 impl Section {
+    /// The section from a shape code and its sizes in metres; None for an unknown shape or missing sizes.
+    pub fn from_row(shape: &str, v: &[f64]) -> Option<Section> {
+        let need = |k: usize| v.len() >= k && v[..k].iter().all(|x| *x > 0.0);
+        Some(match shape.to_ascii_lowercase().as_str() {
+            "circle" if need(1) => Section::Circle { d: v[0] },
+            "tube" if need(2) => Section::Tube { d: v[0], t: v[1] },
+            "i" if need(4) => Section::I { h: v[0], b: v[1], tw: v[2], tf: v[3] },
+            "u" if need(4) => Section::U { h: v[0], b: v[1], tw: v[2], tf: v[3] },
+            "l" if need(3) => Section::L { h: v[0], b: v[1], t: v[2] },
+            "rect" if need(2) => Section::Rect { w: v[1], h: v[0] },
+            "box" if need(3) => Section::Box { w: v[1], h: v[0], t: v[2] },
+            _ => return None,
+        })
+    }
+
     /// The shape code and its sizes in mm, as in a catalogue file.
-    fn row(&self) -> (&'static str, Vec<f64>) {
+    pub fn row(&self) -> (&'static str, Vec<f64>) {
         let mm = |v: &[f64]| v.iter().map(|x| (x * 1e4).round() / 10.0).collect();
         match *self {
             Section::Circle { d } => ("circle", mm(&[d])),
@@ -267,17 +282,13 @@ pub fn import(text: &str) -> Result<Vec<(String, usize)>, String> {
             return Err(bad(tr!("trebuie cel puțin familie, nume, formă și o dimensiune", "needs at least family, name, shape and one size")));
         }
         let v: Vec<f64> = cells[3..].iter().filter(|c| !c.is_empty()).map(|c| c.parse::<f64>().map(|x| x / 1000.0)).collect::<Result<_, _>>().map_err(|_| bad(tr!("dimensiune care nu e număr", "a size that is not a number")))?;
-        let need = |k: usize| if v.len() >= k && v.iter().all(|x| *x > 0.0) { Ok(()) } else { Err(bad(&format!("{} {k} {}", tr!("forma cere", "the shape needs"), tr!("dimensiuni pozitive", "positive sizes")))) };
-        let sec = match cells[2].to_ascii_lowercase().as_str() {
-            "circle" => need(1).map(|_| Section::Circle { d: v[0] }),
-            "tube" => need(2).map(|_| Section::Tube { d: v[0], t: v[1] }),
-            "i" => need(4).map(|_| Section::I { h: v[0], b: v[1], tw: v[2], tf: v[3] }),
-            "u" => need(4).map(|_| Section::U { h: v[0], b: v[1], tw: v[2], tf: v[3] }),
-            "l" => need(3).map(|_| Section::L { h: v[0], b: v[1], t: v[2] }),
-            "rect" => need(2).map(|_| Section::Rect { w: v[1], h: v[0] }),
-            "box" => need(3).map(|_| Section::Box { w: v[1], h: v[0], t: v[2] }),
-            other => Err(bad(&format!("{} '{other}'", tr!("formă necunoscută", "unknown shape")))),
-        }?;
+        let sec = match Section::from_row(&cells[2], &v) {
+            Some(sec) => sec,
+            None if ["circle", "tube", "i", "u", "l", "rect", "box"].contains(&cells[2].to_ascii_lowercase().as_str()) => {
+                return Err(bad(tr!("formei îi lipsesc dimensiuni sau au valori nepozitive", "the shape has missing or non-positive sizes")))
+            }
+            None => return Err(bad(&format!("{} '{}'", tr!("formă necunoscută", "unknown shape"), cells[2]))),
+        };
         let item = Item { name: cells[1].clone(), sec };
         match read.iter_mut().find(|f| f.0 == cells[0]) {
             Some(f) => f.1.push(item),

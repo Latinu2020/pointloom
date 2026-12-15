@@ -5,8 +5,8 @@ use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// shortcut: scans above this are thinned evenly while reading; raise it on machines with a lot of memory.
-const MAX_POINTS: u64 = 8_000_000;
+/// Scans above this many points are thinned evenly while reading; the GUI lets the user raise it (20 bytes a point).
+pub static MAX_POINTS: AtomicU64 = AtomicU64::new(8_000_000);
 
 /// One point, laid out as the graphics card reads it (20 bytes).
 #[repr(C)]
@@ -119,7 +119,7 @@ impl Cloud {
         }
         ensure!(total > 0, tr!("Fișierele nu conțin puncte.", "The files contain no points."));
         let origin: [f64; 3] = std::array::from_fn(|k| ((lo[k] + hi[k]) * 0.5).floor());
-        let stride = total.div_ceil(MAX_POINTS).max(1);
+        let stride = total.div_ceil(MAX_POINTS.load(Ordering::Relaxed)).max(1);
         let done = AtomicU64::new(0);
 
         let parts: Result<Vec<Vec<Raw>>> = paths

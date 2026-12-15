@@ -8,6 +8,7 @@ pub mod fit;
 pub mod ifc;
 pub mod mesh;
 pub mod poisson;
+pub mod project;
 mod semantic;
 pub mod surface;
 
