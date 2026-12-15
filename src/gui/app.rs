@@ -70,6 +70,7 @@ pub struct App {
     renderer: Arc<Mutex<Renderer>>,
     /// tests: POINTLOOM_SHOT=<file.ppm> saves a picture of the window when it is idle, then closes it
     shot: Option<(PathBuf, u32)>,
+    frame_ms: Vec<f32>,
     _all: bool,
 }
 
@@ -124,6 +125,7 @@ impl App {
             core: [[-5.0; 3], [5.0; 3]],
             renderer: Default::default(),
             shot: std::env::var_os("POINTLOOM_SHOT").map(|p| (p.into(), 0)),
+            frame_ms: Vec::new(),
             // tests: POINTLOOM_ALL=1 loads every point
             _all: std::env::var_os("POINTLOOM_ALL").map(|_| crate::processing::cloud::MAX_POINTS.store(u64::MAX, Ordering::Relaxed)).is_some(),
         };
@@ -1104,6 +1106,18 @@ impl App {
 
     /// Tests: a picture of the window (PPM) when nothing is running any more.
     fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some(n) = self.shot.as_ref().map(|s| s.1) else { return };
+        // tests: POINTLOOM_FPS=1 prints the mean time of the frames between 30 and 60, and one pick at the middle
+        if std::env::var_os("POINTLOOM_FPS").is_some() && n > 30 {
+            self.frame_ms.push(ctx.input(|i| i.unstable_dt) * 1000.0);
+        }
+        if n == 59 && std::env::var_os("POINTLOOM_FPS").is_some() {
+            let mean = self.frame_ms.iter().sum::<f32>() / self.frame_ms.len().max(1) as f32;
+            let r = ctx.screen_rect();
+            let t = std::time::Instant::now();
+            let hit = self.pick(r, r.center());
+            eprintln!("frame {mean:.1} ms ({:.0} fps), pick {:.1} ms, hit {}", 1000.0 / mean.max(0.001), t.elapsed().as_secs_f32() * 1000.0, hit.is_some());
+        }
         let Some((path, frames)) = &mut self.shot else { return };
         let image = ctx.input(|i| i.raw.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
         if let Some(img) = image {

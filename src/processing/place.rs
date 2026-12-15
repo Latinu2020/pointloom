@@ -168,6 +168,24 @@ fn supported(cloud: &Cloud, m: &Member, tol: f64, keep: &(dyn Fn(&[f32; 3]) -> b
     ok as f64 >= 0.7 * stations as f64
 }
 
+/// True when `m` runs along an existing pipe, inside it: a pipe's silhouette in a cut can fit a wide profile, and the
+/// pipe is already taken.
+fn inside_pipe(m: &Member, pipes: &[Member]) -> bool {
+    let end = |m: &Member| [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
+    pipes.iter().filter(|e| e.role == Role::Pipe).any(|e| {
+        let par = (0..3).map(|k| e.axis[k] * m.axis[k]).sum::<f64>().abs();
+        let (r, from, to) = (e.item.sec.diag() / 2.0, m.start, end(m));
+        // both ends of m within the pipe's radius of its axis, and m's span overlapping the pipe's
+        let off = |p: [f64; 3]| {
+            let d = [0, 1, 2].map(|k| p[k] - e.start[k]);
+            let t = (0..3).map(|k| d[k] * e.axis[k]).sum::<f64>();
+            ((0..3).map(|k| (d[k] - e.axis[k] * t).powi(2)).sum::<f64>().sqrt(), t)
+        };
+        let ((o0, t0), (o1, t1)) = (off(from), off(to));
+        par > 0.98 && o0 < r && o1 < r && t0.max(t1) > 0.0 && t0.min(t1) < e.length
+    })
+}
+
 /// True when the point lies within the element's footprint: near its axis and between its ends.
 fn on_member(m: &Member, p: [f64; 3], slack: f64) -> bool {
     let d = [p[0] - m.start[0], p[1] - m.start[1], p[2] - m.start[2]];
@@ -230,7 +248,7 @@ pub fn steel(cloud: &Cloud, spec: &Spec, existing: &[Member], cancel: &AtomicBoo
         let wave: Vec<[f64; 3]> = todo.drain(..todo.len().min(64)).collect();
         let results: Vec<Option<Member>> = wave
             .par_iter()
-            .map(|&at| member(cloud, at, spec).ok().filter(|m| m.length >= 1.0 && m.length >= 3.0 * m.item.sec.diag() && m.length < 60.0 && m.rms <= spec.tol && supported(cloud, m, spec.tol, spec.keep)))
+            .map(|&at| member(cloud, at, spec).ok().filter(|m| m.length >= 1.0 && m.length >= 3.0 * m.item.sec.diag() && m.length < 60.0 && m.rms <= spec.tol && !inside_pipe(m, existing) && supported(cloud, m, spec.tol, spec.keep)))
             .collect();
         for m in results.into_iter().flatten() {
             if !found.iter().chain(existing).any(|e| fit::same_run(&m, e)) {
@@ -304,5 +322,26 @@ mod on_a_real_scan {
         for m in &found {
             println!("  {} {:.2} m rms {:.1} mm seen {:.0} %  dir {:.2} {:.2} {:.2}", m.item.name, m.length, m.rms * 1000.0, m.covered * 100.0, m.axis[0], m.axis[1], m.axis[2]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processing::catalog::Family;
+
+    fn member(family: Family, role: Role, name: &str, start: [f64; 3], axis: [f64; 3], length: f64) -> Member {
+        let item = family.items().into_iter().find(|i| i.name == name).unwrap();
+        Member { role, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0 }
+    }
+
+    #[test]
+    fn a_profile_inside_a_pipe_is_that_pipe_and_one_beside_it_is_not() {
+        let pipe = member(Family::Pipe, Role::Pipe, "DN700", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0);
+        let inside = member(Family::Hea, Role::Beam, "HEA 600", [1.0, 0.05, 0.0], [1.0, 0.0, 0.0], 5.0);
+        let beside = member(Family::Hea, Role::Beam, "HEA 200", [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], 5.0);
+        let across = member(Family::Hea, Role::Beam, "HEA 200", [2.0, -1.0, 0.0], [0.0, 1.0, 0.0], 2.0);
+        assert!(inside_pipe(&inside, &[pipe.clone()]));
+        assert!(!inside_pipe(&beside, &[pipe.clone()]) && !inside_pipe(&across, &[pipe]));
     }
 }

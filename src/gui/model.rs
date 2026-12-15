@@ -51,6 +51,8 @@ pub struct Modeller {
     split_t: f64,
     /// an end coordinate is being edited: one undo step for the whole edit
     editing: bool,
+    /// review: the least share of the outline the scan must show (percent) for a steel or wall element to stay
+    review: f32,
 }
 
 /// The settings of a batch run, copied so that it can go on another thread.
@@ -89,7 +91,7 @@ impl Default for Modeller {
     fn default() -> Self {
         // the catalogue files imported before
         catalog::load_saved();
-        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None, origin: [0.0; 3], split_t: 0.0, editing: false }
+        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None, origin: [0.0; 3], split_t: 0.0, editing: false, review: 40.0 }
     }
 }
 
@@ -690,7 +692,7 @@ impl Modeller {
                 };
                 ui.painter().circle_filled(rect.left_center() + vec2(10.0, 0.0), 4.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
                 ui.painter().text(rect.left_top() + vec2(22.0, 3.0), Align2::LEFT_TOP, &m.item.name, bold(13.0), ink);
-                ui.painter().text(rect.left_bottom() + vec2(22.0, -3.0), Align2::LEFT_BOTTOM, format!("{:.2} m  ·  ±{:.1} mm", m.length, m.rms * 1000.0), FontId::proportional(11.5), if on { p.on_accent } else { p.dim });
+                ui.painter().text(rect.left_bottom() + vec2(22.0, -3.0), Align2::LEFT_BOTTOM, format!("{:.2} m  ·  ±{:.1} mm  ·  {:.0} %", m.length, m.rms * 1000.0, m.covered * 100.0), FontId::proportional(11.5), if on { p.on_accent } else { p.dim });
                 let bin = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(24.0, 24.0));
                 let b = ui.interact(bin, ui.id().with(("drop", i)), Sense::click()).on_hover_text(tr!("Șterge", "Delete"));
                 ui.painter().text(bin.center(), Align2::CENTER_CENTER, icon::TRASH, FontId::proportional(15.0), if b.hovered() { p.bad } else { ink });
@@ -703,6 +705,20 @@ impl Modeller {
         });
         if let Some(i) = drop {
             self.delete(i);
+        }
+        // review: what the scan shows least is where a batch is most likely wrong
+        let weak = self.members.iter().filter(|m| m.role != Role::Pipe && (m.covered * 100.0) < self.review as f64).count();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr!("Acoperire minimă", "Least coverage")).size(12.0).color(p.dim));
+            ui.add(egui::Slider::new(&mut self.review, 0.0..=100.0).suffix(" %"));
+        });
+        if ui.add_enabled(weak > 0, egui::Button::new(tr!(format!("Șterge cele {weak} sub prag"), format!("Delete the {weak} below it")))).on_hover_text(tr!("Șterge grinzile, stâlpii, pereții și plăcile pe care scanarea le arată pe mai puțin din contur decât pragul. Țevile rămân. Ctrl+Z anulează.", "Deletes the beams, columns, walls and slabs whose outline the scan shows less of than the threshold. Pipes stay. Ctrl+Z undoes it.")).clicked() {
+            self.keep();
+            let least = self.review as f64;
+            self.members.retain(|m| m.role == Role::Pipe || m.covered * 100.0 >= least);
+            (self.selected, self.second, self.inset) = (None, None, None);
+            self.said = tr!(format!("{weak} elemente șterse. Ctrl+Z le aduce înapoi."), format!("{weak} elements deleted. Ctrl+Z brings them back.")).into();
         }
         if !self.fittings.is_empty() {
             ui.add_space(6.0);
