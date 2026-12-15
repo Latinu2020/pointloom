@@ -78,7 +78,7 @@ pub struct App {
     window: Option<(egui::Pos2, egui::Pos2)>,
     /// what a left drag does in the 3D view
     tool: Tool,
-    /// the side panels are hidden: all the room goes to the 3D view
+    /// the window is too narrow: the side panels are hidden so the 3D view keeps some room
     focus_mode: bool,
     /// the work saved by itself the last time this scan was open, and how many elements it has: taken back only on request
     restorable: Option<(String, usize)>,
@@ -767,7 +767,7 @@ impl App {
                 }
                 ui.label(RichText::new(&self.message).size(12.5).color(if self.failed { p.bad } else { p.dim }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(if self.tool == Tool::Select { tr!("fereastră: trage un dreptunghi peste elemente   ·   dreapta: mută   ·   rotiță: zoom", "window: drag a rectangle over elements   ·   right: pan   ·   wheel: zoom") } else if self.tool == Tool::Pan { tr!("stânga sau dreapta: mută   ·   rotiță: zoom   ·   O: rotire   ·   H: ascunde panourile", "left or right: pan   ·   wheel: zoom   ·   O: orbit   ·   H: hide the panels") } else { tr!("stânga: rotește   ·   dreapta: mută   ·   rotiță: zoom   ·   dublu clic: vezi tot   ·   H: ascunde panourile", "left: rotate   ·   right: pan   ·   wheel: zoom   ·   double-click: fit all   ·   H: hide the panels") }).size(12.0).color(p.dim));
+                    ui.label(RichText::new(if self.tool == Tool::Select { tr!("fereastră: trage un dreptunghi peste elemente   ·   dreapta: mută   ·   rotiță: zoom", "window: drag a rectangle over elements   ·   right: pan   ·   wheel: zoom") } else if self.tool == Tool::Pan { tr!("stânga sau dreapta: mută   ·   rotiță: zoom   ·   O: rotire", "left or right: pan   ·   wheel: zoom   ·   O: orbit") } else { tr!("stânga: rotește   ·   dreapta: mută   ·   rotiță: zoom   ·   dublu clic: vezi tot", "left: rotate   ·   right: pan   ·   wheel: zoom   ·   double-click: fit all") }).size(12.0).color(p.dim));
                 });
             });
         });
@@ -1251,9 +1251,7 @@ impl App {
                 cam.fit(lo, hi);
             }
         }
-        if button(icon::SIDEBAR_SIMPLE, tr!("Ascunde panourile ca vederea 3D să aibă tot spațiul (H)", "Hide the panels so the 3D view has all the room (H)"), self.focus_mode, 8.0) {
-            self.focus_mode = !self.focus_mode;
-        }
+
         for (glyph, tip, yaw, pitch) in [
             (icon::CUBE, tr!("Izometric", "Isometric"), -FRAC_PI_4, 0.6),
             (icon::ARROW_LINE_DOWN, tr!("De sus (T)", "Top (T)"), 0.0, 1.55),
@@ -1347,7 +1345,6 @@ impl App {
                 self.scene.cam.dist /= z;
             }
             self.scene.wire |= set("POINTLOOM_WIRE").is_some();
-            self.focus_mode |= set("POINTLOOM_FOCUS").is_some();
             match set("POINTLOOM_COLOR").as_deref() {
                 Some("height") => self.scene.color = Color::Height,
                 Some("plain") => self.scene.color = Color::Plain,
@@ -1376,6 +1373,8 @@ impl eframe::App for App {
         self.add(dropped);
         let (open, save, fit, top) =
             ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::O), i.modifiers.command && i.key_pressed(Key::S), i.key_pressed(Key::F), i.key_pressed(Key::T)));
+        // the panels give way only when the window is too narrow for them and a usable view
+        self.focus_mode = ctx.screen_rect().width() < 1000.0;
         // one-letter keys for the 3D view, when no field is being typed in
         if self.cloud.is_some() && ctx.memory(|m| m.focused().is_none()) {
             let plain = ctx.input(|i| !i.modifiers.command && !i.modifiers.alt);
@@ -1388,9 +1387,6 @@ impl eframe::App for App {
             }
             if key(Key::W) && self.modelling {
                 self.tool = Tool::Select;
-            }
-            if key(Key::H) {
-                self.focus_mode = !self.focus_mode;
             }
             if key(Key::Z) && self.modelling {
                 if let Some((lo, hi)) = self.model.selected_bounds() {
