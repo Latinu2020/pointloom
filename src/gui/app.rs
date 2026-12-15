@@ -65,6 +65,8 @@ pub struct App {
     chain: Vec<Stage>,
     /// how many elements the chain started with
     chain_from: Option<usize>,
+    /// the work saved by itself the last time this scan was open, and how many elements it has: taken back only on request
+    restorable: Option<(String, usize)>,
     /// when the work was last saved by itself, and what was written
     autosaved: (f64, String),
     /// what the renderer holds of the modelled elements
@@ -127,6 +129,7 @@ impl App {
             project: None,
             adopt_pending: false,
             slabs_pending: false,
+            restorable: None,
             chain: Vec::new(),
             chain_from: None,
             autosaved: (0.0, String::new()),
@@ -203,8 +206,21 @@ impl App {
                 self.model.origin = c.origin;
                 self.sbox.set(false, [0.0; 3], [0.0; 3]);
                 // the work on this scan: from the project being opened, else from the last time it was open
-                let saved = self.project.take().or_else(|| crate::processing::project::autosave_path(&self.files).and_then(|p| std::fs::read_to_string(p).ok()));
+                // (a project opened from a file is applied; the autosave of an earlier session only when asked for)
+                self.restorable = None;
+                let saved = self.project.take();
                 self.autosaved = (0.0, String::new());
+                if saved.is_none() {
+                    if let Some(text) = crate::processing::project::autosave_path(&self.files).and_then(|p| std::fs::read_to_string(p).ok()) {
+                        if let Ok(pr) = crate::processing::project::load(&text, c.origin) {
+                            let n = pr.members.len() + pr.fittings.len();
+                            if n > 0 {
+                                self.message = tr!(format!("{} · {n} elemente din sesiunea trecută, în Modelare: „Recuperează”", self.message), format!("{} · {n} elements from the last session, in Modelling: “Restore”", self.message));
+                                self.restorable = Some((text, n));
+                            }
+                        }
+                    }
+                }
                 if let Some(text) = saved {
                     match crate::processing::project::load(&text, c.origin) {
                         Ok(pr) if !pr.members.is_empty() || !pr.fittings.is_empty() => {
@@ -402,6 +418,19 @@ impl App {
         self.model.adopt(&d.objects, shift);
     }
 
+    /// Takes back the elements saved by themselves the last time this scan was open.
+    fn restore(&mut self) {
+        let (Some((text, _)), Some(c)) = (self.restorable.take(), self.cloud.as_ref()) else { return };
+        match crate::processing::project::load(&text, c.origin) {
+            Ok(pr) => {
+                (self.model.members, self.model.fittings) = (pr.members, pr.fittings);
+                self.autosaved.1 = text;
+                self.message = tr!(format!("{} elemente recuperate", self.model.members.len()), format!("{} elements restored", self.model.members.len()));
+            }
+            Err(e) => self.message = e,
+        }
+    }
+
     /// Pipes (with their elbows and tees), then steel, then slabs, one stage after the other in the background.
     fn extract_all(&mut self) {
         if self.cloud.is_none() || self.job.is_some() {
@@ -525,11 +554,19 @@ impl App {
     fn autosave(&mut self, now: f64) {
         let Some(c) = self.cloud.as_ref().filter(|_| self.job.is_none() && now - self.autosaved.0 > 2.0) else { return };
         self.autosaved.0 = now;
+        // nothing modelled while the last session is still on offer: leave its file alone
+        if self.restorable.is_some() && self.model.members.is_empty() && self.model.fittings.is_empty() {
+            return;
+        }
         let text = self.project(c.origin);
         if text == self.autosaved.1 {
             return;
         }
         if let Some(path) = crate::processing::project::autosave_path(&self.files) {
+            // new work replaces the old file: keep the old one as .bak when it was never taken back
+            if self.restorable.take().is_some() {
+                let _ = std::fs::rename(&path, path.with_extension("bak"));
+            }
             let ok = path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, &text).is_ok();
             if ok {
                 self.autosaved.1 = text;
@@ -803,6 +840,12 @@ impl App {
                     self.model.ui_left(ui, &p);
                     gap(ui);
                     title(ui, tr!("Automat", "Automatic"));
+                    if let Some((_, n)) = &self.restorable {
+                        let label = tr!(format!("{}  Recuperează lucrul anterior ({n})", icon::CUBE_FOCUS), format!("{}  Restore the earlier work ({n})", icon::CUBE_FOCUS));
+                        if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(label)).clicked() {
+                            self.restore();
+                        }
+                    }
                     ui.label(RichText::new(tr!("Țevile găsite de detecție devin țevi din catalog, apoi se racordează singure. Tu verifici și corectezi.", "The pipes the detection found become catalogue pipes, then join themselves. You check and correct.")).size(12.0).color(p.dim));
                     let idle = self.job.is_none() && self.cloud.is_some();
                     if ui.add_enabled_ui(idle, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Preia țevile detectate", icon::CUBE_FOCUS), format!("{}  Take the detected pipes", icon::CUBE_FOCUS))))).inner.clicked() {
