@@ -278,13 +278,7 @@ pub fn slabs(cloud: &Cloud, at: &[[f64; 3]], tol: f64, thick: f64, existing: &[M
             break;
         }
         // a floor already covered: inside the outline of a slab at the same level
-        let covered = found.iter().chain(existing).filter(|m| m.role == Role::Slab).any(|m| {
-            let Section::Rect { w, h } = m.item.sec else { return false };
-            let (d, c) = ([p[0] - m.start[0], p[1] - m.start[1]], m.axis);
-            let (t, side) = (d[0] * c[0] + d[1] * c[1], -d[0] * c[1] + d[1] * c[0]);
-            // the slab's start is the middle of its thickness: its top is half a thickness above
-            (p[2] - (m.start[2] + h / 2.0)).abs() < 0.05 && t > 0.0 && t < m.length && side.abs() < w / 2.0
-        });
+        let covered = found.iter().chain(existing).filter(|m| m.role == Role::Slab).any(|m| fit::slab_contains(m, p));
         if !covered {
             found.extend(slab(cloud, p, tol, thick, keep));
         }

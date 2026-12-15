@@ -30,6 +30,10 @@ pub struct Modeller {
     gap_m: f32,
     pub members: Vec<Member>,
     selected: Option<usize>,
+    /// more elements picked with a window (Shift + drag), besides `selected`
+    group: Vec<usize>,
+    /// a box the 3D view should look at (the element just picked in the list), taken by the view
+    focus: Option<([f32; 3], [f32; 3])>,
     said: String,
     /// the scan cut across the selected element at its middle, in its section's axes
     inset: Option<Inset>,
@@ -91,7 +95,7 @@ impl Default for Modeller {
     fn default() -> Self {
         // the catalogue files imported before
         catalog::load_saved();
-        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None, origin: [0.0; 3], split_t: 0.0, editing: false, review: 40.0 }
+        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, group: Vec::new(), focus: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None, origin: [0.0; 3], split_t: 0.0, editing: false, review: 40.0 }
     }
 }
 
@@ -167,12 +171,64 @@ impl Modeller {
         place::slice(cloud, pl, half, &|p| self.inside(p))
     }
 
-    /// The selected element's box with half a metre around it, for the section box.
-    pub fn selected_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
-        let m = self.members.get(self.selected?)?;
+    /// The box of element `i` with half a metre around it, for the section box and the camera.
+    fn bounds_of(&self, i: usize) -> Option<([f32; 3], [f32; 3])> {
+        let m = self.members.get(i)?;
         let end = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
         let r = m.item.sec.diag() / 2.0 + 0.5;
         Some(([0, 1, 2].map(|k| (m.start[k].min(end[k]) - r) as f32), [0, 1, 2].map(|k| (m.start[k].max(end[k]) + r) as f32)))
+    }
+
+    /// The selected element's box with half a metre around it, for the section box.
+    pub fn selected_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.bounds_of(self.selected?)
+    }
+
+    /// The box to bring into view, once: set when an element is picked from the list or stepped to with the arrow keys.
+    pub fn take_focus(&mut self) -> Option<([f32; 3], [f32; 3])> {
+        self.focus.take()
+    }
+
+    /// Picks element `i` and asks the 3D view to look at it.
+    fn pick_element(&mut self, i: usize) {
+        (self.selected, self.second, self.inset) = (Some(i), None, None);
+        self.group.clear();
+        self.focus = self.bounds_of(i);
+        self.said = self.members[i].describe();
+    }
+
+    /// Every element that has a point of its axis (an end or the middle) inside the window is picked: a window
+    /// drawn with Shift and the mouse. Returns how many.
+    pub fn select_window(&mut self, win: Rect, proj: &dyn Fn([f64; 3]) -> Option<Pos2>) -> usize {
+        let hit: Vec<usize> = (0..self.members.len())
+            .filter(|&i| {
+                let m = &self.members[i];
+                [0.0, 0.5, 1.0].iter().any(|t| proj([0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length * t)).is_some_and(|p| win.contains(p)))
+            })
+            .collect();
+        (self.selected, self.second, self.inset) = (hit.first().copied(), None, None);
+        self.group = hit.iter().copied().skip(1).collect();
+        self.said = match hit.len() {
+            0 => tr!("Nimic în fereastră.", "Nothing in the window.").into(),
+            1 => self.members[hit[0]].describe(),
+            n => tr!(format!("{n} elemente alese. Delete le șterge, Ctrl+Z anulează."), format!("{n} elements picked. Delete removes them, Ctrl+Z undoes.")),
+        };
+        hit.len()
+    }
+
+    /// Steps the pick to the next or previous element (the arrow keys) and looks at it.
+    fn step_through(&mut self, forward: bool) {
+        let n = self.members.len();
+        if n == 0 {
+            return;
+        }
+        let i = match self.selected {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        };
+        self.pick_element(i);
     }
 
     /// A new scan: what was modelled on the old one does not belong to it.
@@ -237,11 +293,38 @@ impl Modeller {
         Batch { family: self.family, size: self.size, tol: self.tol_mm as f64 / 1000.0, gap: self.gap_m as f64, thick, bounds: self.bounds, existing: self.members.clone() }
     }
 
+    /// Removes the elements that are the same one made twice (see `fit::duplicate`), keeping the one the scan shows
+    /// more of. Returns how many went.
+    pub fn clean(&mut self) -> usize {
+        let mut gone: Vec<usize> = Vec::new();
+        for i in 0..self.members.len() {
+            for j in 0..i {
+                if gone.contains(&i) || gone.contains(&j) || !fit::duplicate(&self.members[i], &self.members[j]) {
+                    continue;
+                }
+                let (a, b) = (&self.members[i], &self.members[j]);
+                // the better covered stays; when equal, the longer
+                let worse = if (a.covered, a.length) < (b.covered, b.length) { i } else { j };
+                gone.push(worse);
+            }
+        }
+        if gone.is_empty() {
+            return 0;
+        }
+        gone.sort_unstable();
+        self.keep();
+        for &i in gone.iter().rev() {
+            self.members.remove(i);
+        }
+        (self.selected, self.second, self.inset) = (None, None, None);
+        gone.len()
+    }
+
     /// Adds elements made in a batch, leaving out those already modelled; one undo step.
     pub fn adopt_members(&mut self, new: Vec<Member>) {
         let mut fresh: Vec<Member> = Vec::new();
         for m in new {
-            if !self.members.iter().chain(&fresh).any(|e| e.role == m.role && fit::same_run(&m, e)) {
+            if !self.members.iter().chain(&fresh).any(|e| fit::duplicate(&m, e)) {
                 fresh.push(m);
             }
         }
@@ -327,6 +410,7 @@ impl Modeller {
 
     /// Remembers the elements as they are, before a change.
     fn keep(&mut self) {
+        self.group.clear();
         self.undo.push((self.members.clone(), self.fittings.clone()));
         if self.undo.len() > 50 {
             self.undo.remove(0);
@@ -342,10 +426,27 @@ impl Modeller {
         self.said = tr!("Element șters. Ctrl+Z îl aduce înapoi.", "Element deleted. Ctrl+Z brings it back.").into();
     }
 
+    /// Deletes the picked elements together: one undo step.
+    fn delete_picked(&mut self) {
+        let mut all: Vec<usize> = self.group.iter().copied().chain(self.selected).filter(|&i| i < self.members.len()).collect();
+        all.sort_unstable();
+        all.dedup();
+        if all.is_empty() {
+            return;
+        }
+        self.keep();
+        for &i in all.iter().rev() {
+            self.members.remove(i);
+        }
+        (self.selected, self.second, self.inset) = (None, None, None);
+        self.said = tr!(format!("{} elemente șterse. Ctrl+Z le aduce înapoi.", all.len()), format!("{} elements deleted. Ctrl+Z brings them back.", all.len())).into();
+    }
+
     fn back(&mut self) {
         if let Some((m, f)) = self.undo.pop() {
             (self.members, self.fittings) = (m, f);
             self.second = None;
+            self.group.clear();
             self.selected = self.selected.filter(|&i| i < self.members.len());
             self.inset = None;
             self.said = tr!("Anulat.", "Undone.").into();
@@ -358,8 +459,14 @@ impl Modeller {
             return;
         }
         let (del, undo) = ctx.input(|i| (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace), i.modifiers.command && i.key_pressed(egui::Key::Z)));
-        if let (true, Some(i)) = (del, self.selected) {
-            self.delete(i);
+        if del {
+            self.delete_picked();
+        }
+        // the arrow keys go through the elements one by one, the view following: a quick review
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowRight)) {
+            self.step_through(true);
+        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowLeft)) {
+            self.step_through(false);
         }
         if undo {
             self.back();
@@ -492,7 +599,7 @@ impl Modeller {
         let mut out = Vec::new();
         let tees: Vec<Member> = self.fittings.iter().flat_map(|f| f.pieces()).collect();
         for (i, m) in self.members.iter().chain(&tees).enumerate() {
-            let rgb = if self.selected == Some(i) {
+            let rgb = if self.selected == Some(i) || self.group.contains(&i) {
                 PICKED
             } else if self.second == Some(i) {
                 SECOND
@@ -713,6 +820,7 @@ impl Modeller {
         Self::step(ui, p, "3", tr!("Clic pe element în 3D", "Click the element in 3D"));
         ui.label(RichText::new(tr!("Dă clic pe suprafața țevii sau a profilului. Rotești cu clic-tras, muți cu clic dreapta.", "Click on the surface of the pipe or section. Drag to rotate, right-drag to pan.")).size(12.0).color(p.dim));
         ui.label(RichText::new(tr!("Clic pe un element modelat îl selectează. Trage săgețile roșii de la capete ca să-l lungești sau scurtezi. Delete îl șterge, Ctrl+Z anulează.", "A click on a modelled element selects it. Drag the red arrows at its ends to lengthen or shorten it. Delete removes it, Ctrl+Z undoes.")).size(12.0).color(p.dim));
+        ui.label(RichText::new(tr!("Mai multe elemente: ține Shift și trage o fereastră. Săgețile ↑ ↓ trec prin elemente, iar vederea merge după ele.", "Several elements: hold Shift and drag a window. The ↑ ↓ keys step through the elements, the view following.")).size(12.0).color(p.dim));
         ui.label(RichText::new(tr!("Cot sau teu: selectezi o țeavă, Ctrl+clic pe a doua, apoi „Racordează”.", "Elbow or tee: select one pipe, Ctrl+click the second, then “Join”.")).size(12.0).color(p.dim));
         if !self.said.is_empty() {
             ui.add_space(6.0);
@@ -752,9 +860,10 @@ impl Modeller {
             return;
         }
         let mut drop = None;
+        let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("members").max_height(220.0).show(ui, |ui| {
             for (i, m) in self.members.iter().enumerate() {
-                let on = self.selected == Some(i);
+                let on = self.selected == Some(i) || self.group.contains(&i);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 34.0), Sense::click());
                 if on || r.hovered() {
                     ui.painter().rect_filled(rect, 4.0, if on { p.accent } else { p.field });
@@ -775,12 +884,15 @@ impl Modeller {
                 if b.clicked() {
                     drop = Some(i);
                 } else if r.clicked() {
-                    self.selected = Some(i);
+                    clicked = Some(i);
                 }
             }
         });
         if let Some(i) = drop {
             self.delete(i);
+        }
+        if let Some(i) = clicked {
+            self.pick_element(i);
         }
         // review: what the scan shows least is where a batch is most likely wrong
         let weak = self.members.iter().filter(|m| m.role != Role::Pipe && (m.covered * 100.0) < self.review as f64).count();
@@ -1204,6 +1316,48 @@ impl Modeller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_element_made_twice_stays_once() {
+        let pipe = |x: f64, covered: f64| Member { role: Role::Pipe, item: Family::Pipe.items().remove(3), start: [x, 0.0, 0.0], axis: [0.0, 1.0, 0.0], xdir: [1.0, 0.0, 0.0], length: 2.0, rms: 0.0, covered, outline: Vec::new(), alt: None };
+        let sec = Section::Rect { w: 4.0, h: 0.2 };
+        let item = crate::processing::catalog::Item { name: "Slab".into(), sec };
+        let slab = |x: f64, outline: Vec<Vec<[f64; 2]>>| Member { role: Role::Slab, item: item.clone(), start: [x, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline, alt: None };
+        let l = vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]];
+        // a pipe found twice (the second a bit off to the side), a slab found twice, and a slab in the notch of an L
+        let mut md = Modeller { members: vec![pipe(0.0, 0.7), pipe(0.01, 0.9), pipe(3.0, 1.0), slab(0.0, l.clone()), slab(0.0, l), slab(3.0, Vec::new())], ..Default::default() };
+        let before = md.members.len();
+        assert_eq!(md.clean(), 2);
+        assert_eq!(md.members.len(), before - 2);
+        // the better covered pipe stayed
+        assert!(md.members.iter().any(|m| m.role == Role::Pipe && (m.covered - 0.9).abs() < 1e-9) && !md.members.iter().any(|m| (m.covered - 0.7).abs() < 1e-9));
+        // asked again, nothing more goes; and batch results that repeat what is there are left out
+        assert_eq!(md.clean(), 0);
+        let n = md.members.len();
+        md.adopt_members(vec![pipe(0.0, 0.5)]);
+        assert_eq!(md.members.len(), n);
+    }
+
+    #[test]
+    fn a_window_picks_elements_and_the_list_moves_the_view() {
+        let pipe = |x: f64| Member { role: Role::Pipe, item: Family::Pipe.items().remove(3), start: [x, 0.0, 0.0], axis: [0.0, 1.0, 0.0], xdir: [1.0, 0.0, 0.0], length: 1.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        let mut md = Modeller { members: vec![pipe(0.0), pipe(5.0), pipe(10.0)], ..Default::default() };
+        // the screen shows x, y in tens of pixels
+        let proj = |p: [f64; 3]| Some(pos2(p[0] as f32 * 10.0, p[1] as f32 * 10.0));
+        let n = md.select_window(Rect::from_min_max(pos2(-5.0, -5.0), pos2(60.0, 20.0)), &proj);
+        assert_eq!(n, 2);
+        md.delete_picked();
+        assert_eq!(md.members.len(), 1);
+        assert!((md.members[0].start[0] - 10.0).abs() < 1e-9);
+        md.back();
+        assert_eq!(md.members.len(), 3);
+        // the arrow keys step to the next one and ask the view to look at it
+        md.pick_element(0);
+        md.step_through(true);
+        assert_eq!(md.selected, Some(1));
+        let (lo, hi) = md.take_focus().unwrap();
+        assert!(lo[0] < 5.0 && hi[0] > 5.0 && md.take_focus().is_none());
+    }
 
     #[test]
     fn an_l_shaped_slab_is_drawn_as_its_outline() {

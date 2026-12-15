@@ -574,6 +574,67 @@ pub fn same_run(a: &Member, b: &Member) -> bool {
     off(mid) < 0.5 * b.item.sec.diag() + 0.05 && shared > 0.5 * a.length.min(b.length)
 }
 
+/// True when a point (local coordinates) lies on a slab's top face: inside its outline, or its rectangle when it has none,
+/// and within 5 cm of its level.
+pub fn slab_contains(m: &Member, p: P3) -> bool {
+    let Section::Rect { w, h } = m.item.sec else { return false };
+    let d = [p[0] - m.start[0], p[1] - m.start[1]];
+    let (t, s) = (d[0] * m.axis[0] + d[1] * m.axis[1], d[0] * m.xdir[0] + d[1] * m.xdir[1]);
+    // the slab's start is the middle of its thickness: its top is half a thickness above
+    if (p[2] - (m.start[2] + h / 2.0)).abs() >= 0.05 {
+        return false;
+    }
+    match m.outline.first() {
+        Some(ring) if ring.len() >= 3 => inside_ring(ring, [t, s]) && !m.outline[1..].iter().any(|hole| inside_ring(hole, [t, s])),
+        _ => t > 0.0 && t < m.length && s.abs() < w / 2.0,
+    }
+}
+
+/// Even-odd point in polygon.
+fn inside_ring(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
+    let mut inside = false;
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// True when `a` and `b` are the same element made twice: pipes, beams and columns along one another (`same_run`),
+/// or slabs at one level of which most of the smaller lies on the other.
+pub fn duplicate(a: &Member, b: &Member) -> bool {
+    if a.role != b.role {
+        return false;
+    }
+    match a.role {
+        Role::Pipe | Role::Beam | Role::Column => same_run(a, b),
+        Role::Slab => {
+            // 12 x 12 samples over a's rectangle: the share that lies on b
+            let Section::Rect { w, h } = a.item.sec else { return false };
+            let n = 12;
+            let hit = (0..n * n)
+                .filter(|k| {
+                    let (t, s) = (((k % n) as f64 + 0.5) / n as f64 * a.length, ((k / n) as f64 + 0.5) / n as f64 * w - w / 2.0);
+                    let p = [0, 1].map(|c| a.start[c] + a.axis[c] * t + a.xdir[c] * s);
+                    // only the samples that are on a itself count
+                    slab_contains(a, [p[0], p[1], a.start[2] + h / 2.0]) && slab_contains(b, [p[0], p[1], a.start[2] + h / 2.0])
+                })
+                .count();
+            let own = (0..n * n)
+                .filter(|k| {
+                    let (t, s) = (((k % n) as f64 + 0.5) / n as f64 * a.length, ((k / n) as f64 + 0.5) / n as f64 * w - w / 2.0);
+                    let p = [0, 1].map(|c| a.start[c] + a.axis[c] * t + a.xdir[c] * s);
+                    slab_contains(a, [p[0], p[1], a.start[2] + h / 2.0])
+                })
+                .count();
+            own > 0 && hit as f64 > 0.8 * own as f64
+        }
+        // walls are put in one by one, by hand
+        Role::Wall => false,
+    }
+}
+
 impl Fitting {
     /// Where the axes of an elbow's two pipes cross: the tangent point plus the bend's tangent length along its direction.
     pub fn corner(&self) -> Option<P3> {
@@ -652,10 +713,11 @@ pub fn auto_connect(members: &mut [Member], fittings: &[Fitting], use_it: &dyn F
                     continue;
                 }
             }
-            // tee: one pipe's end near the side of the other, a good angle to it
+            // tee: one pipe's end near the side of the other, square to it (within 10 degrees): a tee at another angle is
+            // not made, and the pipes are left as they are
             for (run, br, tr, ob, sb, dr, dbr) in [(i, j, ta, ob, sb, da, db), (j, i, tb, oa, sa, db, da)] {
                 let side = tr > dr && tr < members[run].length - dr;
-                if side && dbr <= dr + 0.001 && ob > -0.05 && ob < 0.4 + dr / 2.0 && dot(members[run].axis, members[br].axis).abs() < 0.87 {
+                if side && dbr <= dr + 0.001 && ob > -0.05 && ob < 0.4 + dr / 2.0 && dot(members[run].axis, members[br].axis).abs() < 0.17 {
                     tees.push((ob, run, br, sb, gap));
                 }
             }
@@ -1162,6 +1224,18 @@ mod tests {
         let end = add(branch.start, mul(branch.axis, branch.length));
         assert!((end[1] - reach).abs() < 1e-9, "{end:?}");
         assert!((run.length - 10.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn only_a_square_branch_gets_an_automatic_tee() {
+        let tee_for = |axis: P3| {
+            let mut m = vec![pipe([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0), pipe([0.0, 3.0, 0.0], axis, 2.97)];
+            // the branch comes down onto the run: axis points back towards it
+            auto_connect(&mut m, &[], &|_| true).len()
+        };
+        assert_eq!(tee_for([0.0, -1.0, 0.0]), 1);
+        // 45 degrees is not square: no tee, the pipes stay as they are
+        assert_eq!(tee_for([0.7071, -0.7071, 0.0]), 0);
     }
 
     #[test]

@@ -65,6 +65,8 @@ pub struct App {
     chain: Vec<Stage>,
     /// how many elements the chain started with
     chain_from: Option<usize>,
+    /// where a selection window (Shift + drag, in Modelling) was started
+    window: Option<egui::Pos2>,
     /// the work saved by itself the last time this scan was open, and how many elements it has: taken back only on request
     restorable: Option<(String, usize)>,
     /// when the work was last saved by itself, and what was written
@@ -130,6 +132,7 @@ impl App {
             adopt_pending: false,
             slabs_pending: false,
             restorable: None,
+            window: None,
             chain: Vec::new(),
             chain_from: None,
             autosaved: (0.0, String::new()),
@@ -446,12 +449,15 @@ impl App {
         use crate::processing::{catalog::Family, place};
         let Some(stage) = self.chain.pop() else {
             if let Some(from) = self.chain_from.take() {
+                // a last look: nothing twice
+                let twice = self.model.clean();
                 let n = self.model.members.len().saturating_sub(from);
+                let note = if twice > 0 { tr!(format!(" {twice} dubluri scoase."), format!(" {twice} duplicates removed.")) } else { String::new() };
                 if let Ok(out) = std::env::var("POINTLOOM_CHAIN_OUT") {
                     let roles: Vec<String> = self.model.members.iter().map(|m| format!("{:?} {} {:.2}", m.role, m.item.name, m.length)).collect();
                     let _ = std::fs::write(out, format!("{n} new, {} fittings\n{}\n", self.model.fittings.len(), roles.join("\n")));
                 }
-                self.message = tr!(format!("Gata: {n} elemente noi (țevi, oțel, plăci). Verifică-le și corectează."), format!("Done: {n} new elements (pipes, steel, slabs). Check them and correct.")).into();
+                self.message = tr!(format!("Gata: {n} elemente noi (țevi, oțel, plăci).{note} Verifică-le și corectează."), format!("Done: {n} new elements (pipes, steel, slabs).{note} Check them and correct.")).into();
             }
             return;
         };
@@ -959,6 +965,9 @@ impl App {
         let p = self.pal();
         egui::SidePanel::right("right").exact_width(250.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                // nothing is wider than the panel: a long row would push the buttons out of sight
+                ui.set_max_width(ui.available_width());
+                ui.spacing_mut().slider_width = 90.0;
                 if self.modelling {
                     self.model.ui_right(ui, &p);
                     ui.add_space(12.0);
@@ -1045,10 +1054,33 @@ impl App {
             if self.modelling {
                 self.model.keys(ui.ctx());
             }
+            // a window to pick several modelled elements: Shift and drag with the left button
+            if self.modelling && !held {
+                if r.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.shift) {
+                    self.window = r.interact_pointer_pos();
+                }
+                if let (Some(a), Some(b)) = (self.window, r.interact_pointer_pos()) {
+                    let win = egui::Rect::from_two_pos(a, b);
+                    ui.painter_at(rect).rect(win, 0.0, p.accent.gamma_multiply(0.15), egui::Stroke::new(1.2_f32, p.accent));
+                    if r.drag_stopped() {
+                        self.window = None;
+                        self.model.select_window(win, &proj);
+                        self.message = self.model.said().to_string();
+                    }
+                }
+                if r.drag_stopped() {
+                    self.window = None;
+                }
+            }
+            // the element picked in the list, or stepped to with the arrows: the view goes to it
+            if let Some((lo, hi)) = self.model.take_focus() {
+                self.scene.cam.fit(lo, hi);
+            }
             // ---- camera
+            let windowing = self.window.is_some();
             let s = &mut self.scene;
             let d = if held { egui::Vec2::ZERO } else { r.drag_delta() };
-            if held {
+            if held || windowing {
             } else if r.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
                 s.cam.yaw -= d.x * 0.008;
                 s.cam.pitch = (s.cam.pitch + d.y * 0.008).clamp(-1.55, 1.55);
