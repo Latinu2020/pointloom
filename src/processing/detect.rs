@@ -3,6 +3,7 @@
 //! The scan is thinned to an even grid and every point gets a normal (as for the surface). Planes grow outwards from
 //! a seed over neighbours with the same normal on the same plane. Of what is left, neighbouring points form groups,
 //! and in each group RANSAC looks for the circle that the most normals point away from, along one axis.
+//! Last, `semantic` says what each plane is (floor, ceiling, wall, door, furniture) from how it sits among the others.
 use super::surface::{dist2, prepared, Index, Node};
 use super::{Cloud, Pt, Quality};
 use anyhow::{ensure, Result};
@@ -18,18 +19,33 @@ type V = Vector3<f64>;
 pub enum Kind {
     Wall,
     Floor,
+    Ceiling,
     Slope,
+    Door,
+    Table,
+    Seat,
+    Furniture,
     Pipe,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Wall, Kind::Floor, Kind::Slope, Kind::Pipe];
+    pub const ALL: [Kind; 9] = [Kind::Wall, Kind::Floor, Kind::Ceiling, Kind::Slope, Kind::Door, Kind::Table, Kind::Seat, Kind::Furniture, Kind::Pipe];
     pub fn name(self) -> &'static str {
-        [tr!("Pereți", "Walls"), tr!("Planșee", "Floors"), tr!("Plane înclinate", "Sloped planes"), tr!("Țevi", "Pipes")][self as usize]
+        [
+            tr!("Pereți", "Walls"),
+            tr!("Pardoseli", "Floors"),
+            tr!("Tavane", "Ceilings"),
+            tr!("Plane înclinate", "Sloped planes"),
+            tr!("Uși", "Doors"),
+            tr!("Mese", "Tables"),
+            tr!("Scaune", "Seats"),
+            tr!("Mobilier", "Furniture"),
+            tr!("Țevi", "Pipes"),
+        ][self as usize]
     }
-    /// The LAS class the preview colours the points with.
+    /// The LAS class the preview colours the points with (64 and up are the user-defined classes of LAS 1.4).
     pub fn class(self) -> u8 {
-        [6, 9, 4, 10][self as usize]
+        [6, 9, 64, 4, 65, 66, 67, 68, 10][self as usize]
     }
 }
 
@@ -303,25 +319,37 @@ fn refine(c: &Candidate, pts: &[Node], comp: &[u32], l: &Limits) -> Option<(Obje
     if on.len() < 120 {
         return None;
     }
-    let (mut along, mut angle): (Vec<f64>, [bool; 12]) = (Vec::with_capacity(on.len()), [false; 12]);
+    let (mut along, mut angle): (Vec<f64>, [usize; 12]) = (Vec::with_capacity(on.len()), [0; 12]);
     for &i in &on {
         let d = v(pts[i as usize].pos) - centre;
         along.push(d.dot(&axis));
         let t = d.dot(&e2).atan2(d.dot(&e1));
-        angle[(((t / std::f64::consts::TAU + 0.5) * 12.0) as usize).min(11)] = true;
+        angle[(((t / std::f64::consts::TAU + 0.5) * 12.0) as usize).min(11)] += 1;
     }
     along.sort_by(f64::total_cmp);
     let (t0, t1) = (pick(&along, 0.01), pick(&along, 0.99));
-    if t1 - t0 < 3.0 * r || angle.iter().filter(|&&b| b).count() < 4 {
+    // seen over an unbroken arc of at least 150 degrees: the rounded corner of a room or a cabinet shows a quarter
+    let seen = angle.map(|n| n >= (on.len() / 33).max(3));
+    let arc = (0..12).map(|s| (0..12).take_while(|k| seen[(s + k) % 12]).count()).max().unwrap_or(0);
+    if t1 - t0 < 3.0 * r || arc < 5 {
+        return None;
+    }
+    // and hollow: the points of the group that lie inside the circle belong to a plate or a wall the circle only touches
+    let inside = comp.iter().filter(|&&i| {
+        let d = v(pts[i as usize].pos) - centre;
+        let (a, q) = (d.dot(&axis), (d - axis * d.dot(&axis)).norm());
+        a >= t0 && a <= t1 && q < 0.7 * r
+    });
+    if inside.count() as f64 > 0.08 * on.len() as f64 {
         return None;
     }
     let step = r.max(4.0 * l.s);
     let bins = ((t1 - t0) / step).ceil() as usize + 1;
-    let mut seen = vec![false; bins];
+    let mut covered = vec![false; bins];
     for &t in along.iter().filter(|&&t| t >= t0 && t <= t1) {
-        seen[((t - t0) / step) as usize] = true;
+        covered[((t - t0) / step) as usize] = true;
     }
-    if (seen.iter().filter(|&&b| b).count() as f64) < 0.6 * bins as f64 {
+    if (covered.iter().filter(|&&b| b).count() as f64) < 0.6 * bins as f64 {
         return None;
     }
     let shape = Shape::Pipe { a: f(centre + axis * t0), b: f(centre + axis * t1), r: r as f32 };
@@ -397,6 +425,7 @@ pub fn detect(cloud: &Cloud, quality: Quality, cancel: &AtomicBool, say: &dyn Fn
     // planes that are only strips of a pipe wall are not walls
     let axes: Vec<(V, V, f64)> = objs.iter().filter_map(|o| if let Shape::Pipe { a, b, r } = o.shape { Some((v(a), (v(b) - v(a)).normalize(), r as f64)) } else { None }).collect();
     let strip: Vec<bool> = objs.iter().map(|o| is_pipe_strip(o, &axes)).collect();
+    super::semantic::classify(&mut objs);
     // largest first within each kind, as the lists show them
     let mut order: Vec<usize> = (0..objs.len()).filter(|&i| !strip[i]).collect();
     order.sort_by_key(|&i| (objs[i].kind as usize, std::cmp::Reverse(objs[i].points)));
@@ -458,11 +487,86 @@ mod tests {
     fn finds_the_wall_the_floor_and_the_pipe() {
         let d = detect(&scene(), Quality::Normal, &AtomicBool::new(false), &|_, _| {}).unwrap();
         let count = |k| d.objects.iter().filter(|o| o.kind == k).count();
-        assert!(count(Kind::Wall) >= 1 && count(Kind::Floor) >= 1, "{:?}", d.objects.iter().map(|o| (o.kind, o.describe())).collect::<Vec<_>>());
+        assert!(count(Kind::Wall) >= 1 && count(Kind::Floor) >= 1 && count(Kind::Ceiling) == 0, "{:?}", d.objects.iter().map(|o| (o.kind, o.describe())).collect::<Vec<_>>());
         let pipes: Vec<_> = d.objects.iter().filter(|o| o.kind == Kind::Pipe).collect();
         assert_eq!(pipes.len(), 1, "{:?}", d.objects.iter().map(|o| (o.kind, o.describe())).collect::<Vec<_>>());
         let Shape::Pipe { r, a, b } = pipes[0].shape else { unreachable!() };
         assert!((r - 0.1).abs() < 0.01, "radius {r}");
         assert!((dist2(a, b).sqrt() - 3.0).abs() < 0.3);
+    }
+
+    fn cloud_of(points: Vec<[f32; 3]>) -> Cloud {
+        let mut rng = StdRng::seed_from_u64(11);
+        let pts: Vec<Pt> = points.iter().map(|p| Pt { pos: p.map(|c| c + rng.gen_range(-0.004..0.004f32)), rgb: [200; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] }).collect();
+        Cloud { total: pts.len() as u64, points: pts, min: [-1.0; 3], max: [7.0; 3], core: [[-1.0; 3], [7.0; 3]], gain: 1.0, ..Default::default() }
+    }
+    /// a 6 x 3 m wall at x = 0
+    fn wall() -> Vec<[f32; 3]> {
+        (0..300).flat_map(|a| (0..150).map(move |b| [0.0, a as f32 * 0.02, b as f32 * 0.02])).collect()
+    }
+    fn pipes_in(points: Vec<[f32; 3]>) -> Vec<Object> {
+        let d = detect(&cloud_of(points), Quality::Normal, &AtomicBool::new(false), &|_, _| {}).unwrap();
+        d.objects.into_iter().filter(|o| o.kind == Kind::Pipe).collect()
+    }
+
+    /// 300 mm pipe along a wall, seen only from the room: 200 degrees of the circle, the rest is against the wall
+    #[test]
+    fn a_pipe_seen_from_one_side_is_found() {
+        let mut p = wall();
+        for a in 0..250 {
+            for k in 0..40 {
+                let t = (k as f32 / 40.0 - 0.5) * 200f32.to_radians();
+                p.push([0.16 + 0.15 * t.cos(), 1.0 + a as f32 * 0.02, 1.5 + 0.15 * t.sin()]);
+            }
+        }
+        let found = pipes_in(p);
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    /// the rounded corner between two walls is a quarter of a circle
+    #[test]
+    fn a_rounded_corner_is_not_a_pipe() {
+        let mut p: Vec<[f32; 3]> = Vec::new();
+        for a in 0..300 {
+            for b in 0..150 {
+                let (y, z) = (a as f32 * 0.02, b as f32 * 0.02);
+                p.push([0.0, y, z]);
+                p.push([0.2 + y * 0.0 + 0.0, y, z]); // placeholder keeps the density of the wall behind
+            }
+        }
+        p.clear();
+        for a in 0..300 {
+            for b in 0..150 {
+                let (u, z) = (a as f32 * 0.02, b as f32 * 0.02);
+                p.push([0.0, 0.3 + u, z]); // wall along y, from y = 0.3
+                p.push([0.3 + u, 0.0, z]); // wall along x, from x = 0.3
+            }
+            for k in 0..15 {
+                let t = k as f32 / 15.0 * std::f32::consts::FRAC_PI_2;
+                for b in 0..150 {
+                    p.push([0.3 - 0.3 * t.sin(), 0.3 - 0.3 * t.cos(), b as f32 * 0.02]);
+                }
+            }
+        }
+        let found = pipes_in(p);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// a board with an upright board at each end: solid between two strips
+    #[test]
+    fn a_plate_between_two_strips_is_not_a_pipe() {
+        let mut p = Vec::new();
+        for a in 0..250 {
+            let y = a as f32 * 0.02;
+            for c in 0..30 {
+                p.push([2.0 + c as f32 * 0.02, y, 0.8]);
+            }
+            for h in 0..25 {
+                p.push([2.0, y, 0.8 + h as f32 * 0.02]);
+                p.push([2.6, y, 0.8 + h as f32 * 0.02]);
+            }
+        }
+        let found = pipes_in(p);
+        assert!(found.is_empty(), "{found:?}");
     }
 }

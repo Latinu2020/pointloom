@@ -5,6 +5,7 @@ pub mod dxf;
 pub mod export;
 pub mod mesh;
 pub mod poisson;
+mod semantic;
 pub mod surface;
 
 pub use cloud::{Cloud, Pt};

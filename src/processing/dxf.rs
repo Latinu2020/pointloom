@@ -9,7 +9,12 @@ pub fn layer(k: Kind) -> (&'static str, u8) {
     match k {
         Kind::Wall => ("WALLS", 1),
         Kind::Floor => ("FLOORS", 5),
+        Kind::Ceiling => ("CEILINGS", 4),
         Kind::Slope => ("SLOPED_PLANES", 3),
+        Kind::Door => ("DOORS", 6),
+        Kind::Table => ("TABLES", 40),
+        Kind::Seat => ("SEATS", 50),
+        Kind::Furniture => ("FURNITURE", 8),
         Kind::Pipe => ("PIPES", 30),
     }
 }
@@ -20,8 +25,8 @@ const LINE_LAYERS: [(&str, u8); 5] = [("CONTOUR_PLAN", 2), ("CONTOUR_FACADE", 4)
 
 /// Everything up to the entities: the layers.
 fn header(d: &mut String) {
-    let _ = write!(d, "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n9\n");
-    let solid = [Kind::Wall, Kind::Floor, Kind::Slope, Kind::Pipe].map(layer);
+    let _ = write!(d, "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n{}\n", Kind::ALL.len() + LINE_LAYERS.len());
+    let solid = Kind::ALL.map(layer);
     for (name, c) in solid.into_iter().chain(LINE_LAYERS.into_iter().filter(|l| l.0 != "PIPE_AXES")).chain([("PIPE_AXES", 2)]) {
         let _ = write!(d, "0\nLAYER\n2\n{name}\n70\n0\n62\n{c}\n6\nCONTINUOUS\n");
     }

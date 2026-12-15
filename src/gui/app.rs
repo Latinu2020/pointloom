@@ -45,7 +45,7 @@ pub struct App {
     contours: bool,
     detection: Option<Detection>,
     /// which kinds of objects go into the DXF
-    export_kinds: [bool; 4],
+    export_kinds: [bool; Kind::ALL.len()],
     /// the preview shows the detected objects
     want_found: bool,
     shown_found: bool,
@@ -92,7 +92,7 @@ impl App {
             plan: PlanView::default(),
             contours: false,
             detection: None,
-            export_kinds: [true; 4],
+            export_kinds: [true; Kind::ALL.len()],
             want_found: false,
             shown_found: false,
             core: [[-5.0; 3], [5.0; 3]],
@@ -473,7 +473,7 @@ impl App {
                 });
                 gap(ui);
                 title(ui, tr!("Obiecte", "Objects"));
-                ui.label(RichText::new(tr!("Pereți, planșee, acoperișuri și țevi, recunoscute în scanare.", "Walls, floors, roofs and pipes recognised in the scan.")).size(12.0).color(p.dim));
+                ui.label(RichText::new(tr!("Pereți, pardoseli, tavane, uși, mobilier și țevi, recunoscute în scanare.", "Walls, floors, ceilings, doors, furniture and pipes recognised in the scan.")).size(12.0).color(p.dim));
                 let busy = self.job.is_some();
                 if ui.add_enabled_ui(self.cloud.is_some() && !busy, |ui| ui.add_sized([ui.available_width(), 32.0], egui::Button::new(tr!(format!("{}  Detectează obiecte", icon::CUBE_FOCUS), format!("{}  Detect objects", icon::CUBE_FOCUS))))).inner.clicked() {
                     self.find();
@@ -779,8 +779,10 @@ impl eframe::App for App {
 }
 
 // ---------------------------------------------------------------- small widgets
+/// Same colours as `klass` in the point shader.
+const KIND_RGB: [[u8; 3]; 9] = [[222, 102, 82], [69, 140, 217], [140, 190, 235], [84, 158, 77], [170, 95, 200], [196, 140, 80], [230, 200, 90], [150, 120, 100], [247, 163, 36]];
 fn kind_color(k: Kind) -> Color32 {
-    let [r, g, b] = [[222, 102, 82], [69, 140, 217], [84, 158, 77], [247, 163, 36]][k as usize];
+    let [r, g, b] = KIND_RGB[k as usize];
     Color32::from_rgb(r, g, b)
 }
 fn panel(p: &Palette) -> egui::Frame {

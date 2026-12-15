@@ -104,6 +104,7 @@ vec3 ramp(float t){ // the Turbo colour map
 vec3 klass(int c){
   if(c==2) return vec3(.62,.46,.30); if(c==3) return vec3(.55,.74,.36); if(c==4) return vec3(.33,.62,.30);
   if(c==5) return vec3(.16,.48,.24); if(c==6) return vec3(.87,.40,.32); if(c==10) return vec3(.97,.64,.14); if(c==9) return vec3(.27,.55,.85);
+  if(c==64) return vec3(.55,.75,.92); if(c==65) return vec3(.67,.37,.78); if(c==66) return vec3(.77,.55,.31); if(c==67) return vec3(.90,.78,.35); if(c==68) return vec3(.59,.47,.39);
   return vec3(.66,.68,.70);
 }
 void main(){
