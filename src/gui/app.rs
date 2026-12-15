@@ -176,6 +176,7 @@ impl App {
                 (self.want_found, self.shown_found) = (false, false);
                 self.renderer.lock().unwrap().set_cloud(c.clone());
                 self.model.clear();
+                self.model.origin = c.origin;
                 self.sbox.set(false, [0.0; 3], [0.0; 3]);
                 // the work on this scan: from the project being opened, else from the last time it was open
                 let saved = self.project.take().or_else(|| crate::processing::project::autosave_path(&self.files).and_then(|p| std::fs::read_to_string(p).ok()));

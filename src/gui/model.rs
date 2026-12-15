@@ -44,6 +44,12 @@ pub struct Modeller {
     arrows: Vec<Shape>,
     /// the section box: points outside it are left out of every fit
     pub bounds: Option<[[f32; 3]; 2]>,
+    /// the scan's survey position: the end coordinates are shown and typed in survey coordinates
+    pub origin: [f64; 3],
+    /// where Split cuts the selected element, metres from its start
+    split_t: f64,
+    /// an end coordinate is being edited: one undo step for the whole edit
+    editing: bool,
 }
 
 /// The scan cut across an element, in a frame fixed when it was cut (so the element can move in it), and the view.
@@ -63,7 +69,7 @@ impl Default for Modeller {
     fn default() -> Self {
         // the catalogue files imported before
         catalog::load_saved();
-        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None }
+        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None, origin: [0.0; 3], split_t: 0.0, editing: false }
     }
 }
 
@@ -139,7 +145,7 @@ impl Modeller {
 
     /// A new scan: what was modelled on the old one does not belong to it.
     pub fn clear(&mut self) {
-        *self = Modeller { family: self.family, size: self.size, dir: self.dir, tol_mm: self.tol_mm, gap_m: self.gap_m, ..Default::default() };
+        *self = Modeller { family: self.family, size: self.size, dir: self.dir, tol_mm: self.tol_mm, gap_m: self.gap_m, origin: self.origin, ..Default::default() };
     }
 
     /// Places the chosen catalogue item on the element under `at` (a point of the scan, local coordinates).
@@ -812,6 +818,48 @@ impl Modeller {
             ui.label(format!("{:.2}, {:.2}, {:.2}", m.axis[0], m.axis[1], m.axis[2]));
             ui.end_row();
         });
+        if let Some(i) = self.selected.filter(|&i| i < self.members.len()) {
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr!("Coordonatele capetelor (m)", "End coordinates (m)")).size(12.5).color(p.dim));
+            let m = &self.members[i];
+            let (o, a) = (self.origin, m.axis);
+            let survey = |q: [f64; 3]| [q[0] + o[0], q[1] + o[1], q[2] + o[2]];
+            let (s0, e0) = (survey(m.start), survey([0, 1, 2].map(|k| m.start[k] + a[k] * m.length)));
+            let (mut s, mut e) = (s0, e0);
+            let mut changed = false;
+            for (name, v) in [(tr!("Început", "Start"), &mut s), (tr!("Sfârșit", "End"), &mut e)] {
+                ui.label(RichText::new(name).size(12.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let w = (ui.available_width() - 8.0) / 3.0 - 1.0;
+                    for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        changed |= ui.add_sized([w, 22.0], egui::DragValue::new(&mut v[k]).speed(0.005).max_decimals(3).prefix(format!("{axis} "))).changed();
+                    }
+                });
+            }
+            if changed {
+                if !self.editing {
+                    self.keep();
+                    self.editing = true;
+                }
+                self.set_ends(i, [0, 1, 2].map(|k| s[k] - o[k]), [0, 1, 2].map(|k| e[k] - o[k]));
+            } else if !ui.ctx().is_using_pointer() {
+                self.editing = false;
+            }
+            // split
+            let len = self.members[i].length;
+            if !(self.split_t > 0.01 && self.split_t < len - 0.01) {
+                self.split_t = len / 2.0;
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.split_t).speed(0.01).range(0.011..=(len - 0.011).max(0.012)).max_decimals(3).suffix(" m")).on_hover_text(tr!("Distanța de la început la locul tăieturii", "Distance from the start to the cut"));
+                if ui.add_sized([ui.available_width(), 24.0], egui::Button::new(format!("{}  {}", icon::SCISSORS, tr!("Împarte aici", "Split here")))).on_hover_text(tr!("Taie elementul în două la distanța aleasă", "Cuts the element in two at the chosen distance")).clicked() {
+                    self.split(i, self.split_t);
+                    self.split_t = 0.0;
+                }
+            });
+        }
         ui.add_space(8.0);
         let mut gone = false;
         ui.horizontal(|ui| {
@@ -826,6 +874,38 @@ impl Modeller {
         if let (true, Some(i)) = (gone, self.selected) {
             self.delete(i);
         }
+    }
+
+    /// Puts the ends of element `i` at `s` and `e` (local coordinates): the axis follows, the section keeps its turn about it.
+    fn set_ends(&mut self, i: usize, s: [f64; 3], e: [f64; 3]) {
+        let (s, e) = (Vector3::from(s), Vector3::from(e));
+        let len = (e - s).norm();
+        if len < 0.01 {
+            return;
+        }
+        let a = (e - s) / len;
+        let m = &mut self.members[i];
+        let x = Vector3::from(m.xdir);
+        let mut x = x - a * x.dot(&a);
+        if x.norm() < 1e-6 {
+            x = a.cross(&if a.z.abs() < 0.9 { Vector3::z() } else { Vector3::x() });
+        }
+        let x = x.normalize();
+        (m.start, m.axis, m.xdir, m.length) = ([s.x, s.y, s.z], [a.x, a.y, a.z], [x.x, x.y, x.z], len);
+        self.inset = None;
+    }
+
+    /// Cuts element `i` in two at `t` metres from its start; the halves are separate elements that meet there.
+    fn split(&mut self, i: usize, t: f64) {
+        let Some(m) = self.members.get(i).filter(|m| t > 0.01 && t < m.length - 0.01) else { return };
+        let mut second = m.clone();
+        second.start = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * t);
+        second.length = m.length - t;
+        self.keep();
+        self.members[i].length = t;
+        self.members.insert(i + 1, second);
+        self.inset = None;
+        self.said = tr!(format!("Împărțit la {t:.3} m: două elemente."), format!("Split at {t:.3} m: two elements.")).into();
     }
 
     /// Moves the element across its axis by `d` (metres in the frame), and turns it about its own centre line by `turn`.
@@ -1037,6 +1117,29 @@ impl Modeller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ends_can_be_moved_and_an_element_split() {
+        let hea = Family::Hea.items().into_iter().find(|i| i.name == "HEA 140").unwrap();
+        let m = Member { role: Role::Beam, item: hea, start: [0.0, 0.0, 3.0], axis: [1.0, 0.0, 0.0], xdir: [0.0, 0.0, 1.0], length: 4.0, rms: 0.0, covered: 1.0 };
+        let mut md = Modeller { members: vec![m], ..Default::default() };
+        // the far end moves up: the beam tilts, its section stays square to the new axis
+        md.set_ends(0, [0.0, 0.0, 3.0], [3.0, 0.0, 7.0]);
+        let m = &md.members[0];
+        assert!((m.length - 5.0).abs() < 1e-12 && (m.axis[0] - 0.6).abs() < 1e-12 && (m.axis[2] - 0.8).abs() < 1e-12);
+        assert!((0..3).map(|k| m.axis[k] * m.xdir[k]).sum::<f64>().abs() < 1e-12);
+        // a cut in two: lengths add up, the halves meet, one undo brings it back
+        md.split(0, 2.0);
+        assert_eq!(md.members.len(), 2);
+        let (a, b) = (&md.members[0], &md.members[1]);
+        assert!((a.length + b.length - 5.0).abs() < 1e-12);
+        assert!((0..3).all(|k| (a.start[k] + a.axis[k] * a.length - b.start[k]).abs() < 1e-12));
+        md.back();
+        assert_eq!(md.members.len(), 1);
+        // outside the element nothing is cut
+        md.split(0, 5.0);
+        assert_eq!(md.members.len(), 1);
+    }
 
     #[test]
     fn an_i_section_is_filled_without_overlaps() {
