@@ -57,6 +57,8 @@ pub struct PlanView {
     measure: bool,
     taken: Vec<[f32; 2]>,
     /// modelling: a click on the cut places the chosen catalogue section there
+    /// the Modelling tab: the same view, with the catalogue in front and no contour tools
+    pub modelling: bool,
     place: bool,
     family: Family,
     /// the size within the family, or none for the one that fits best
@@ -90,6 +92,7 @@ impl Default for PlanView {
             overview: None,
             terrain_tex: None,
             terrain_dirty: false,
+            modelling: false,
             place: false,
             family: Family::Pipe,
             size: None,
@@ -117,7 +120,7 @@ fn id_of(c: &Arc<Cloud>) -> usize {
 impl PlanView {
     /// New scan: the values that make sense for it.
     fn reset(&mut self, c: &Arc<Cloud>) {
-        *self = PlanView { mode: self.mode, cloud_id: id_of(c), ..Default::default() };
+        *self = PlanView { mode: self.mode, modelling: self.modelling, cloud_id: id_of(c), ..Default::default() };
         let (lo, hi) = (c.core[0], c.core[1]);
         self.z = (lo[2] as f64 + c.origin[2] + 1.2).min((hi[2] as f64 + lo[2] as f64) / 2.0 + c.origin[2]);
         let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.0);
@@ -229,6 +232,10 @@ impl PlanView {
         if self.cloud_id != id_of(cloud) {
             self.reset(cloud);
         }
+        if self.modelling {
+            return self.ui_model_left(ui, p, cloud);
+        }
+        self.place = false;
         ui.label(RichText::new(tr!("Contururi", "Contours")).font(bold(14.5)));
         ui.label(RichText::new(tr!("Alegi tipul și locul tăieturii, apoi extragi conturul.", "Choose the kind and place of the cut, then extract the contour.")).size(12.0).color(p.dim));
         ui.horizontal(|ui| {
@@ -243,9 +250,23 @@ impl PlanView {
                 }
             }
         });
+        self.ui_cut(ui, p, cloud);
         if self.mode != Mode::Terrain {
-            self.ui_catalogue(ui, p);
+            ui.label(RichText::new(tr!("Grosimea feliei", "Slice thickness")).size(12.5).color(p.dim));
+            ui.add(egui::Slider::new(&mut self.thick_cm, 1.0..=20.0).suffix(" cm").max_decimals(0));
+            ui.label(RichText::new(tr!("Celula conturului", "Contour cell")).size(12.5).color(p.dim));
+            ui.add(egui::Slider::new(&mut self.cell_cm, 1.0..=10.0).suffix(" cm").max_decimals(0));
+            self.refresh_live(cloud);
+            let shown = self.live.len();
+            ui.label(RichText::new(tr!(format!("{} puncte în felie", super::app::thousands(shown as u64)), format!("{} points in the slice", super::app::thousands(shown as u64)))).color(if shown == 0 { p.bad } else { p.dim }));
+            if cloud.points.len() as u64 > 0 && (cloud.points.len() as u64) < cloud.total {
+                ui.label(RichText::new(tr!("Scanarea e rărită la citire; felia are mai puține puncte decât în fișier.", "The scan is thinned when read; the slice has fewer points than the file.")).size(12.0).color(p.dim));
+            }
         }
+    }
+
+    /// The place of the cut: its height (plan), or its direction and position (section).
+    fn ui_cut(&mut self, ui: &mut egui::Ui, p: &Palette, cloud: &Arc<Cloud>) {
         let (lo, hi) = (cloud.core[0], cloud.core[1]);
         let z0 = cloud.origin[2];
         match self.mode {
@@ -272,6 +293,9 @@ impl PlanView {
                 ui.label(RichText::new(tr!("Poziția planului", "Plane position")).size(12.5).color(p.dim));
                 ui.add(egui::Slider::new(&mut self.offset, -half..=half).suffix(" m").max_decimals(2));
                 ui.horizontal(|ui| {
+                    if self.modelling {
+                        return;
+                    }
                     for (on, name) in [(false, tr!("Poziția tăieturii", "Cut position")), (true, tr!("Secțiunea", "Section"))] {
                         let b = egui::Button::new(RichText::new(name).color(if self.show_section == on { p.on_accent } else { p.text })).fill(if self.show_section == on { p.accent } else { p.field });
                         if ui.add(b).clicked() {
@@ -298,68 +322,108 @@ impl PlanView {
                 ui.label(RichText::new(tr!("Terenul e partea de jos a scanării; acoperișurile și coroanele copacilor se taie. Nu se trasează peste celule fără puncte.", "The terrain is the bottom of the scan; roofs and tree crowns are cut away. Nothing is traced over cells without points.")).size(12.0).color(p.dim));
             }
         }
-        if self.mode != Mode::Terrain {
-            ui.label(RichText::new(tr!("Grosimea feliei", "Slice thickness")).size(12.5).color(p.dim));
-            ui.add(egui::Slider::new(&mut self.thick_cm, 1.0..=20.0).suffix(" cm").max_decimals(0));
-            ui.label(RichText::new(tr!("Celula conturului", "Contour cell")).size(12.5).color(p.dim));
-            ui.add(egui::Slider::new(&mut self.cell_cm, 1.0..=10.0).suffix(" cm").max_decimals(0));
-            self.refresh_live(cloud);
-            let shown = self.live.len();
-            ui.label(RichText::new(tr!(format!("{} puncte în felie", super::app::thousands(shown as u64)), format!("{} points in the slice", super::app::thousands(shown as u64)))).color(if shown == 0 { p.bad } else { p.dim }));
-            if cloud.points.len() as u64 > 0 && (cloud.points.len() as u64) < cloud.total {
-                ui.label(RichText::new(tr!("Scanarea e rărită la citire; felia are mai puține puncte decât în fișier.", "The scan is thinned when read; the slice has fewer points than the file.")).size(12.0).color(p.dim));
-            }
-        }
     }
 
-    /// The modelling controls: what to place and how tightly it must sit on the points.
-    fn ui_catalogue(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.add_space(6.0);
-        ui.separator();
-        ui.label(RichText::new(tr!("Modelare din catalog", "Model from the catalogue")).font(bold(14.5)));
-        ui.label(RichText::new(tr!("1. Alegi țeava sau profilul.  2. Apeși „Plasează la clic”.  3. Dai clic pe secțiunea elementului din vederea din dreapta.", "1. Pick the pipe or section.  2. Press “Place on click”.  3. Click the element's section in the view on the right.")).size(12.0).color(p.dim));
-        let b = egui::Button::new(RichText::new(tr!(format!("{}  Plasează la clic", icon::CURSOR_CLICK), format!("{}  Place on click", icon::CURSOR_CLICK))).color(if self.place { p.on_accent } else { p.text })).fill(if self.place { p.accent } else { p.field });
-        if ui.add_sized([ui.available_width(), 30.0], b).clicked() {
-            self.place = !self.place;
-            self.measure = false;
-            // elements are placed on the section, not on the overview of the cut position
-            if self.place && self.mode == Mode::Facade && !self.show_section {
-                self.show_section = true;
-                self.fit = true;
-            }
+    /// A numbered heading of the Modelling tab.
+    fn step(ui: &mut egui::Ui, p: &Palette, n: &str, text: &str) {
+        ui.add_space(10.0);
+        ui.label(RichText::new(format!("{n}.  {text}")).font(bold(14.5)).color(p.accent));
+    }
+
+    /// The Modelling tab, top to bottom: the view, the catalogue, the click.
+    fn ui_model_left(&mut self, ui: &mut egui::Ui, p: &Palette, cloud: &Arc<Cloud>) {
+        self.place = true;
+        self.measure = false;
+        if self.mode == Mode::Terrain {
+            self.mode = Mode::Plan;
         }
+        if self.mode == Mode::Facade {
+            self.show_section = true;
+        }
+        ui.label(RichText::new(tr!("Modelare", "Modelling")).font(bold(14.5)));
+        ui.label(RichText::new(tr!("Pui în model țevi, grinzi, stâlpi și pereți din catalog, aliniați pe norul de puncte.", "Put pipes, beams, columns and walls from the catalogue into the model, lined up on the point cloud.")).size(12.0).color(p.dim));
+
+        Self::step(ui, p, "1", tr!("Alege vederea", "Pick the view"));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let w = (ui.available_width() - 4.0) / 2.0;
+            for (m, name) in [(Mode::Plan, tr!("Plan", "Plan")), (Mode::Facade, tr!("Secțiune", "Section"))] {
+                let on = self.mode == m;
+                let b = egui::Button::new(RichText::new(name).color(if on { p.on_accent } else { p.text })).fill(if on { p.accent } else { p.field });
+                if ui.add_sized([w, 30.0], b).clicked() && !on {
+                    self.mode = m;
+                    self.fit = true;
+                }
+            }
+        });
+        let help = match self.mode {
+            Mode::Plan => tr!("Din plan modelezi stâlpi, țevi verticale și pereți. Taie la înălțimea la care se vede secțiunea lor.", "From the plan you model columns, vertical pipes and walls. Cut at a height where their section shows."),
+            _ => tr!("Din secțiune modelezi grinzi și țevi orizontale. Taie perpendicular pe ele.", "From the section you model beams and horizontal pipes. Cut across them."),
+        };
+        ui.label(RichText::new(help).size(12.0).color(p.dim));
+        self.ui_cut(ui, p, cloud);
+        ui.label(RichText::new(tr!("Grosimea feliei", "Slice thickness")).size(12.5).color(p.dim));
+        ui.add(egui::Slider::new(&mut self.thick_cm, 1.0..=20.0).suffix(" cm").max_decimals(0));
+        self.refresh_live(cloud);
+        let shown = self.live.len();
+        ui.label(RichText::new(tr!(format!("{} puncte în felie", super::app::thousands(shown as u64)), format!("{} points in the slice", super::app::thousands(shown as u64)))).color(if shown == 0 { p.bad } else { p.dim }));
+
+        Self::step(ui, p, "2", tr!("Alege din catalog", "Pick from the catalogue"));
         let families: Vec<Family> = [Family::Pipe].into_iter().chain(Family::STEEL).chain((self.mode == Mode::Plan).then_some(Family::Wall)).collect();
         if !families.contains(&self.family) {
             self.family = Family::Pipe;
         }
-        let before = self.family;
-        egui::ComboBox::from_id_salt("family").width(ui.available_width() - 8.0).selected_text(self.family.name()).show_ui(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             for f in families {
-                ui.selectable_value(&mut self.family, f, f.name());
+                let on = self.family == f;
+                let b = egui::Button::new(RichText::new(f.name()).color(if on { p.on_accent } else { p.text })).fill(if on { p.accent } else { p.field });
+                if ui.add(b).clicked() && !on {
+                    self.family = f;
+                    self.size = None;
+                }
             }
         });
-        if self.family != before {
-            self.size = None;
-        }
-        let items = self.family.items();
-        if self.family != Family::Wall {
-            let shown = self.size.and_then(|i| items.get(i)).map_or(tr!("Auto (cea mai potrivită)", "Auto (best fit)").to_string(), |i| i.name.clone());
-            egui::ComboBox::from_id_salt("size").width(ui.available_width() - 8.0).selected_text(shown).height(320.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.size, None, tr!("Auto (cea mai potrivită)", "Auto (best fit)"));
-                for (i, it) in items.iter().enumerate() {
-                    ui.selectable_value(&mut self.size, Some(i), &it.name);
+        if self.family == Family::Wall {
+            ui.label(RichText::new(tr!("Grosimea peretelui se ia din cele două fețe scanate și se rotunjește la catalog (10–60 cm).", "The wall thickness is read from its two scanned faces and rounded to the catalogue (10–60 cm).")).size(12.0).color(p.dim));
+        } else {
+            let items = self.family.items();
+            egui::ScrollArea::vertical().id_salt("sizes").max_height(190.0).show(ui, |ui| {
+                // "Auto" first, then every size with a small drawing of its section
+                let mut rows: Vec<(Option<usize>, String, Option<Item>)> = vec![(None, tr!("Auto: cea mai potrivită", "Auto: the best fit").to_string(), None)];
+                rows.extend(items.iter().enumerate().map(|(i, it)| (Some(i), it.name.clone(), Some(it.clone()))));
+                for (i, name, item) in rows {
+                    let on = self.size == i;
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 12.0, 28.0), Sense::click());
+                    if on || r.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, if on { p.accent } else { p.field });
+                    }
+                    let ink = if on { p.on_accent } else { p.text };
+                    if let Some(it) = item {
+                        // the section, scaled into a 22 px square
+                        let o = it.sec.outline();
+                        let k = 22.0 / it.sec.diag() as f32;
+                        let at = rect.left_center() + egui::vec2(16.0, 0.0);
+                        let mut line: Vec<Pos2> = o.iter().map(|q| at + egui::vec2(q[0] as f32 * k, -(q[1] as f32) * k)).collect();
+                        line.push(line[0]);
+                        ui.painter().add(Shape::line(line, Stroke::new(1.5_f32, ink)));
+                    }
+                    ui.painter().text(rect.left_center() + egui::vec2(38.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.5), ink);
+                    if r.clicked() {
+                        self.size = i;
+                    }
                 }
             });
         }
         ui.label(RichText::new(tr!("Toleranța potrivirii", "Fit tolerance")).size(12.5).color(p.dim));
         ui.add(egui::Slider::new(&mut self.tol_mm, 2.0..=40.0).suffix(" mm").max_decimals(0));
-        ui.label(RichText::new(tr!("Golul maxim de-a lungul elementului", "Largest gap along the element")).size(12.5).color(p.dim));
+        ui.label(RichText::new(tr!("Gol maxim în lungime", "Largest gap in the length")).size(12.5).color(p.dim));
         ui.add(egui::Slider::new(&mut self.gap_m, 0.1..=3.0).suffix(" m").max_decimals(1));
-        let help = match self.mode {
-            Mode::Plan => tr!("În plan: stâlpi, țevi verticale și pereți. Clic pe secțiunea elementului; lungimea urmează norul în sus și în jos.", "In plan: columns, vertical pipes and walls. Click on the element's section; its length follows the scan up and down."),
-            _ => tr!("În secțiune: grinzi și țevi care trec prin tăietură. Clic pe secțiunea elementului; lungimea urmează norul în ambele sensuri.", "In section: beams and pipes that cross the cut. Click on the element's section; its length follows the scan both ways."),
-        };
-        ui.label(RichText::new(help).size(12.0).color(p.dim));
+
+        Self::step(ui, p, "3", tr!("Dă clic în vedere", "Click in the view"));
+        let pick = if self.family == Family::Wall { tr!("Perete", "Wall").to_string() } else { self.size.and_then(|i| self.family.items().get(i).map(|it| it.name.clone())).unwrap_or_else(|| format!("{} · auto", self.family.name())) };
+        ui.label(RichText::new(tr!(format!("Clic pe secțiunea elementului din vederea din dreapta. Se plasează: {pick}.", ), format!("Click the element's section in the view on the right. It places: {pick}."))).size(12.5));
+        ui.label(RichText::new(tr!("Profilul se aliniază pe puncte, iar lungimea se întinde singură de-a lungul norului. Mai jos, în dreapta, o poți ajusta.", "The section lines up on the points and its length stretches along the cloud by itself. Adjust it on the right.")).size(12.0).color(p.dim));
         if !self.said.is_empty() {
             ui.label(RichText::new(&self.said).size(12.5).color(p.accent));
         }
@@ -411,6 +475,16 @@ impl PlanView {
 
     /// The right panel. True when the user asks to save the DXF.
     pub fn ui_right(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
+        if self.modelling {
+            ui.label(RichText::new(tr!("Afișare", "Display")).font(bold(14.5)));
+            ui.checkbox(&mut self.show_points, tr!("Punctele din felie", "Slice points"));
+            if self.members.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr!("Nimic modelat încă. Elementele plasate apar aici, cu mărime, lungime și abatere.", "Nothing modelled yet. Placed elements show up here with size, length and deviation.")).size(12.0).color(p.dim));
+            }
+            self.ui_members(ui, p);
+            return false;
+        }
         let mut save = false;
         ui.label(RichText::new(tr!("Afișare", "Display")).font(bold(14.5)));
         ui.checkbox(&mut self.show_points, tr!("Punctele din felie", "Slice points"));
@@ -632,7 +706,7 @@ impl PlanView {
         }
         if self.place && !self.measure && self.mode != Mode::Terrain {
             let hint = tr!(format!("Clic pe secțiunea unui element: {}", self.family.name()), format!("Click an element's section: {}", self.family.name()));
-            painter.text(rect.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(14.0), Color32::from_rgb(247, 163, 36));
+            painter.text(rect.center_top() + egui::vec2(0.0, 34.0), egui::Align2::CENTER_TOP, hint, egui::FontId::proportional(14.0), Color32::from_rgb(247, 163, 36));
         }
         if self.place && !self.measure && r.clicked() && self.mode != Mode::Terrain && !(self.mode == Mode::Facade && !self.show_section) {
             if let Some(m) = r.interact_pointer_pos() {
@@ -705,7 +779,25 @@ impl PlanView {
                 let mut pts: Vec<Pos2> = m.item.sec.outline().iter().map(|q| self.to_screen(rect, [(c[0] + co * q[0] - s * q[1]) as f32, (c[1] + s * q[0] + co * q[1]) as f32])).collect();
                 pts.push(pts[0]);
                 let col = if self.selected == Some(i) { Color32::from_rgb(247, 163, 36) } else { Color32::from_rgb(90, 200, 120) };
+                let top = pts.iter().fold(pts[0], |a, q| if q.y < a.y { *q } else { a });
                 painter.add(Shape::line(pts, Stroke::new(2.0_f32, col)));
+                painter.text(top + egui::vec2(0.0, -4.0), egui::Align2::CENTER_BOTTOM, format!("{}  {:.2} m", m.item.name, m.length), egui::FontId::proportional(13.0), col);
+            }
+            // the chosen size, drawn to scale under the cursor: shows what will be placed and how it compares with the points
+            if let (true, false, Some(h)) = (self.place, self.measure, r.hover_pos()) {
+                let at = self.to_world(rect, h);
+                let cross = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(247, 163, 36, 200));
+                painter.line_segment([h - egui::vec2(10.0, 0.0), h + egui::vec2(10.0, 0.0)], cross);
+                painter.line_segment([h - egui::vec2(0.0, 10.0), h + egui::vec2(0.0, 10.0)], cross);
+                let ghost = match (self.family, self.size) {
+                    (Family::Wall, _) | (_, None) => None,
+                    (f, Some(i)) => f.items().get(i).cloned(),
+                };
+                if let Some(it) = ghost {
+                    let mut pts: Vec<Pos2> = it.sec.outline().iter().map(|q| self.to_screen(rect, [at[0] + q[0] as f32, at[1] + q[1] as f32])).collect();
+                    pts.push(pts[0]);
+                    painter.add(Shape::line(pts, Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(247, 163, 36, 200))));
+                }
             }
         }
         // measuring

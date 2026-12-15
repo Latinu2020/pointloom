@@ -164,6 +164,7 @@ impl App {
                 } else if let (true, Ok(spec)) = (self.shot.is_some(), std::env::var("POINTLOOM_CUT")) {
                     let c = self.cloud.clone().unwrap();
                     self.plan.preset(&c, &spec);
+                    self.plan.modelling = std::env::var_os("POINTLOOM_MODEL").is_some();
                     self.contours = true;
                     self.extract();
                 }
@@ -365,11 +366,13 @@ impl App {
                     });
                 });
                 ui.add_space(10.0);
-                for (on, name) in [(false, "Model 3D"), (true, tr!("Contururi", "Contours"))] {
-                    let sel = self.contours == on;
-                    let b = egui::Button::new(RichText::new(name).color(if sel { p.on_accent } else { p.text })).fill(if sel { p.accent } else { p.field });
+                // Model 3D, Contours, Modelling: the last two share the plan view
+                for (tab, name) in [(0, "Model 3D"), (1, tr!("Contururi", "Contours")), (2, tr!("Modelare", "Modelling"))] {
+                    let now = if !self.contours { 0 } else if self.plan.modelling { 2 } else { 1 };
+                    let b = egui::Button::new(RichText::new(name).color(if now == tab { p.on_accent } else { p.text })).fill(if now == tab { p.accent } else { p.field });
                     if ui.add(b).clicked() {
-                        self.contours = on;
+                        self.contours = tab > 0;
+                        self.plan.modelling = tab == 2;
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -415,7 +418,7 @@ impl App {
                     if ui.add_sized([ui.available_width(), 38.0], egui::Button::new(tr!(format!("{}  Oprește", icon::STOP), format!("{}  Stop", icon::STOP)))).clicked() {
                         j.cancel.store(true, Ordering::Relaxed);
                     }
-                } else {
+                } else if !(self.contours && self.plan.modelling) {
                     let ready = self.cloud.is_some();
                     let label = if self.contours { tr!(format!("{}  Extrage conturul", icon::LINE_SEGMENTS), format!("{}  Extract contour", icon::LINE_SEGMENTS)) } else { tr!(format!("{}  Reconstruiește suprafața", icon::POLYGON), format!("{}  Reconstruct surface", icon::POLYGON)) };
                     let text = RichText::new(label).font(bold(14.5)).color(if ready { p.on_accent } else { p.dim });
