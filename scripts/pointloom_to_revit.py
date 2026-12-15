@@ -7,7 +7,7 @@
 # (start from a Mechanical/Plumbing template; the Architectural template has none).
 #
 # INPUTS (Python Script node):
-#   IN[0]  path of the file Pointloom wrote (string)
+#   IN[0]  path of the file Pointloom wrote (a File Path node: press Browse and pick the .revit.txt)
 #   IN[1]  optional [x, y, z] in METRES: where the file's base point lands in Revit's internal coordinates. Default [0,0,0].
 #          The file holds metres from its base point (the scan origin, survey coordinates, written in its header),
 #          so link the point cloud in Revit so that the same survey point sits at this position.
@@ -120,7 +120,7 @@ def section_angle(a, b, xdir, vertical):
     return math.atan2(s, c)
 
 
-path = IN[0]
+path = str(IN[0])   # the File Path node gives a path object
 shift = list(IN[1]) if len(IN) > 1 and IN[1] else [0.0, 0.0, 0.0]
 type_name = IN[2] if len(IN) > 2 else None
 system_name = IN[3] if len(IN) > 3 else None
