@@ -5,7 +5,7 @@
 //! was measured: 0.2 m thick for walls and floors, 0.05 m for doors, 0.04 m for furniture, grown away from the visible
 //! side. Each element's description gives how far its points lay from the plane. There are no openings in the walls,
 //! no rooms and no materials.
-use super::catalog::{nearest_pipe, Item, Section};
+use super::catalog::{Item, Section};
 use super::detect::{Kind, Object, Shape};
 use super::fit::{Fitting, Member, Role};
 use anyhow::{Context, Result};
@@ -180,20 +180,6 @@ fn solid(o: &Object, room: P) -> Tris {
     }
 }
 
-/// `origin` is the survey position of the scan: it becomes the place of the site, so the model keeps its coordinates
-/// while every shape stays small and precise.
-/// Detected pipes become exact cylinders, at the catalogue diameter when the measured one is that close to it.
-fn pipe_member(o: &Object) -> Option<Member> {
-    let Shape::Pipe { a, b, r } = o.shape else { return None };
-    let (a, b) = (a.map(|c| c as f64), b.map(|c| c as f64));
-    let d = 2.0 * r as f64;
-    let item = nearest_pipe(d).unwrap_or(Item { name: format!("D{:.0}", d * 1000.0), sec: Section::Circle { d } });
-    let axis = unit(sub(b, a));
-    let xdir = unit(cross(axis, if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
-    let len = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt();
-    Some(Member { role: Role::Pipe, item, start: a, axis, xdir, length: len, rms: o.rms as f64, covered: 1.0 })
-}
-
 /// The profile of a catalogue item, as IFC's parameterised profile.
 fn profile(f: &mut File, it: &Item) -> usize {
     let n = text(&it.name);
@@ -209,6 +195,9 @@ fn profile(f: &mut File, it: &Item) -> usize {
 }
 
 /// `members` are the elements placed from the catalogue; they are written as their exact section swept along the axis.
+/// `origin` is the survey position of the scan: it becomes the place of the site, so the model keeps its coordinates
+/// while every shape stays small and precise.
+/// Detected pipes become exact cylinders, at the catalogue diameter when the measured one is that close to it.
 pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], origin: [f64; 3], path: &Path) -> Result<()> {
     let mut f = File { body: String::new(), n: 0, rng: StdRng::seed_from_u64(0x1fc4) };
     let g = |f: &mut File| f.guid();
@@ -264,7 +253,7 @@ pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], orig
         let guid = g(&mut f);
         elements.push(f.add(format!("{class}('{guid}',$,'{}','{}',$,#{place},#{def},$,{tail})", text(&name), text(&format!("Fitted to {} points, RMS {:.0} mm", obj.points, obj.rms * 1000.0)))));
     }
-    let pipes: Vec<Member> = objects.iter().filter_map(|o| pipe_member(o)).collect();
+    let pipes: Vec<Member> = objects.iter().filter_map(|o| super::fit::detected_pipe(o)).collect();
     let up = f.add("IFCDIRECTION((0.,0.,1.))");
     for m in members.iter().chain(&pipes) {
         let prof = profile(&mut f, &m.item);

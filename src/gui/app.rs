@@ -47,6 +47,8 @@ pub struct App {
     sbox: super::sbox::SectionBox,
     /// a project opened from a file, applied once its scans are loaded
     project: Option<String>,
+    /// the modelling tab asked for the detected pipes while the detection was still to run
+    adopt_pending: bool,
     /// when the work was last saved by itself, and what was written
     autosaved: (f64, String),
     /// what the renderer holds of the modelled elements
@@ -105,6 +107,7 @@ impl App {
             model: Default::default(),
             sbox: Default::default(),
             project: None,
+            adopt_pending: false,
             autosaved: (0.0, String::new()),
             solids: Vec::new(),
             contours: false,
@@ -185,7 +188,13 @@ impl App {
                             self.message = tr!(format!("{} · {} elemente modelate recuperate", self.message, self.model.members.len()), format!("{} · {} modelled elements restored", self.message, self.model.members.len()));
                         }
                         Ok(_) => {}
-                        Err(e) => self.message = e,
+                        Err(e) => {
+                            // an unreadable file must not be overwritten by the next autosave: keep it as .bak
+                            if let Some(path) = crate::processing::project::autosave_path(&self.files) {
+                                let _ = std::fs::rename(&path, path.with_extension("bak"));
+                            }
+                            self.message = format!("{e}  ({})", tr!("fișierul a fost păstrat ca .bak", "the file was kept as .bak"));
+                        }
                     }
                 }
                 // tests: POINTLOOM_PICK=x,y,z places the chosen element at that point of the scan
@@ -202,7 +211,11 @@ impl App {
                 }
                 self.cloud = Some(c);
                 self.scene.cam.fit(self.core[0], self.core[1]);
-                if self.shot.is_some() && std::env::var_os("POINTLOOM_MESH").is_some() {
+                if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
+                    // tests: detect, take the pipes, join them
+                    (self.modelling, self.contours) = (true, false);
+                    self.adopt();
+                } else if self.shot.is_some() && std::env::var_os("POINTLOOM_MESH").is_some() {
                     self.build();
                 } else if self.shot.is_some() && std::env::var_os("POINTLOOM_DETECT").is_some() {
                     self.find();
@@ -228,6 +241,17 @@ impl App {
             Ok(Done::Found(d)) => {
                 self.message = tr!(format!("{} obiecte găsite (puncte la {:.1} cm)", d.objects.len(), d.spacing * 100.0), format!("{} objects found (points at {:.1} cm)", d.objects.len(), d.spacing * 100.0));
                 self.detection = Some(d);
+                if std::mem::take(&mut self.adopt_pending) {
+                    self.adopt();
+                    if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
+                        self.model.auto_join();
+                        if let Ok(path) = std::env::var("POINTLOOM_REVIT") {
+                            self.message = format!("{:?}", self.revit_files(Path::new(&path)));
+                        }
+                        self.scene.points = true;
+                        self.scene.mesh = false;
+                    }
+                }
                 self.want_found = true;
                 self.shown_found = false;
             }
@@ -316,6 +340,16 @@ impl App {
         }
     }
 
+    /// The pipes of the automatic detection become modelled pipes; the detection runs first when it has not yet.
+    fn adopt(&mut self) {
+        let (Some(c), Some(d)) = (&self.cloud, &self.detection) else {
+            self.adopt_pending = true;
+            return self.find();
+        };
+        let shift = [0, 1, 2].map(|k| d.origin[k] - c.origin[k]);
+        self.model.adopt(&d.objects, shift);
+    }
+
     fn find(&mut self) {
         let Some(cloud) = self.cloud.clone() else { return };
         let q = self.params.quality;
@@ -380,6 +414,24 @@ impl App {
                 self.load();
             }
             Err(e) => self.message = e,
+        }
+    }
+
+    /// The modelled pipes, fittings, beams and columns as a file for the Dynamo script, which is written beside it.
+    fn revit_files(&self, path: &Path) -> Result<String, String> {
+        let c = self.cloud.as_ref().ok_or("no scan")?;
+        let (text, notes) = crate::processing::revit::write(&self.model.members, &self.model.fittings, c.origin);
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+        let script = path.with_file_name("pointloom_to_revit.py");
+        std::fs::write(&script, include_str!("../../scripts/pointloom_to_revit.py")).map_err(|e| e.to_string())?;
+        let extra = if notes.is_empty() { String::new() } else { format!(" · {}", notes.join("; ")) };
+        Ok(format!("{}{extra}", tr!(format!("Revit: {} și scriptul pointloom_to_revit.py salvate", path.display()), format!("Revit: {} and the script pointloom_to_revit.py saved", path.display()))))
+    }
+
+    fn save_revit(&mut self) {
+        let name = self.files.first().and_then(|f| f.file_stem()).map_or("elemente".into(), |s| s.to_string_lossy().into_owned());
+        if let Some(p) = rfd::FileDialog::new().add_filter(tr!("Fișier pentru Revit", "File for Revit"), &["txt"]).set_file_name(format!("{name}.revit.txt")).save_file() {
+            self.message = self.revit_files(&p).unwrap_or_else(|e| e);
         }
     }
 
@@ -468,6 +520,10 @@ impl App {
                         if ui.add_enabled(self.detection.is_some() || !self.model.members.is_empty(), egui::Button::new(tr!("IFC  ·  model BIM (Revit, ArchiCAD)", "IFC  ·  BIM model (Revit, ArchiCAD)"))).clicked() {
                             ui.close_menu();
                             self.save_ifc();
+                        }
+                        if ui.add_enabled(!self.model.members.is_empty(), egui::Button::new(tr!("Revit  ·  elemente native, cu script Dynamo", "Revit  ·  native elements, with a Dynamo script"))).on_hover_text(tr!("Țevi, coturi, teuri, grinzi și stâlpi modelați de tine, ca elemente Revit editabile. Scriptul Dynamo se salvează lângă fișier.", "Pipes, elbows, tees, beams and columns you modelled, as editable Revit elements. The Dynamo script is saved beside the file.")).clicked() {
+                            ui.close_menu();
+                            self.save_revit();
                         }
                     });
                 });
@@ -597,6 +653,16 @@ impl App {
                 gap(ui);
                 if self.modelling {
                     self.model.ui_left(ui, &p);
+                    gap(ui);
+                    title(ui, tr!("Automat", "Automatic"));
+                    ui.label(RichText::new(tr!("Țevile găsite de detecție devin țevi din catalog, apoi se racordează singure. Tu verifici și corectezi.", "The pipes the detection found become catalogue pipes, then join themselves. You check and correct.")).size(12.0).color(p.dim));
+                    let idle = self.job.is_none() && self.cloud.is_some();
+                    if ui.add_enabled_ui(idle, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Preia țevile detectate", icon::CUBE_FOCUS), format!("{}  Take the detected pipes", icon::CUBE_FOCUS))))).inner.clicked() {
+                        self.adopt();
+                    }
+                    if ui.add_enabled_ui(self.model.pipes() >= 2, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Racordează automat", icon::PLUGS_CONNECTED), format!("{}  Join automatically", icon::PLUGS_CONNECTED))))).inner.clicked() {
+                        self.model.auto_join();
+                    }
                     return;
                 }
                 if self.contours {

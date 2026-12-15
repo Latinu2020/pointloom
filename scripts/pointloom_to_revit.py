@@ -1,0 +1,221 @@
+# -*- coding: utf-8 -*-
+# Pointloom -> Revit: builds NATIVE pipes, pipe fittings, beams and columns from the file made by
+# Pointloom (Export > Revit). IronPython 2.7 (Dynamo 2.x); also runs in CPython 3 Dynamo.
+#
+# WHAT IT DOES: it MODIFIES the open model. It creates pipes, elbows, tees, beams and columns. Nothing is deleted.
+# Undo with Ctrl+Z (one transaction). Needs a Revit project with a pipe type, a piping system type and a level
+# (start from a Mechanical/Plumbing template; the Architectural template has none).
+#
+# INPUTS (Python Script node):
+#   IN[0]  path of the file Pointloom wrote (string)
+#   IN[1]  optional [x, y, z] in METRES: where the file's base point lands in Revit's internal coordinates. Default [0,0,0].
+#          The file holds metres from its base point (the scan origin, survey coordinates, written in its header),
+#          so link the point cloud in Revit so that the same survey point sits at this position.
+#   IN[2]  optional pipe type name        IN[3] optional piping system type name        IN[4] optional level name
+# OUTPUT: OUT = a short report: what was created, and what could not be (with the reason).
+import clr
+clr.AddReference('RevitServices')
+from RevitServices.Persistence import DocumentManager
+from RevitServices.Transactions import TransactionManager
+clr.AddReference('RevitAPI')
+from Autodesk.Revit.DB import *
+from Autodesk.Revit.DB.Plumbing import Pipe, PipeType, PipingSystemType
+from Autodesk.Revit.DB.Structure import StructuralType
+clr.AddReference('RevitAPIUI')
+from Autodesk.Revit.UI import *
+import math, io
+
+doc = DocumentManager.Instance.CurrentDBDocument
+uidoc = DocumentManager.Instance.CurrentUIApplication.ActiveUIDocument
+
+FEET = 1.0 / 0.3048   # Revit stores lengths in feet; the file is in metres
+
+
+# --- parse start (plain Python, no Revit: tested on its own) ---
+def parse(text):
+    """The Pointloom file as a dict: base, pipes, elbows, tees, frames. Raises ValueError on a bad line."""
+    rows = [l.rstrip("\r\n").split("\t") for l in text.splitlines() if l.strip()]
+    if not rows or rows[0][:2] != ["pointloom-revit", "1"]:
+        raise ValueError("not a Pointloom Revit file (first line should be: pointloom-revit<TAB>1)")
+    out = {"base": [0.0, 0.0, 0.0], "pipes": {}, "elbows": [], "tees": [], "frames": {}}
+    for n, r in enumerate(rows[1:], 2):
+        try:
+            k = r[0]
+            if k == "base":
+                out["base"] = [float(v) for v in r[1:4]]
+            elif k == "pipe":
+                out["pipes"][int(r[1])] = {"name": r[2], "nominal": float(r[3]), "outer": float(r[4]),
+                                           "a": [float(v) for v in r[5:8]], "b": [float(v) for v in r[8:11]]}
+            elif k == "elbow":
+                out["elbows"].append(((int(r[1]), int(r[2])), (int(r[3]), int(r[4]))))
+            elif k == "tee":
+                out["tees"].append(((int(r[1]), int(r[2])), (int(r[3]), int(r[4]))))
+            elif k == "frame":
+                out["frames"][int(r[1])] = {"role": r[2], "name": r[3], "shape": r[4],
+                                            "sizes": [float(v) for v in r[5:9]],
+                                            "a": [float(v) for v in r[9:12]], "b": [float(v) for v in r[12:15]]}
+            elif k == "xdir":
+                out["frames"][int(r[1])]["xdir"] = [float(v) for v in r[2:5]]
+            else:
+                raise ValueError("unknown row type " + k)
+        except (IndexError, ValueError, KeyError) as e:
+            raise ValueError("line %d: %s" % (n, e))
+    return out
+# --- parse end ---
+
+
+def pt(p, shift):
+    """A point of the file (metres from the base) as a Revit point in feet."""
+    return XYZ((p[0] + shift[0]) * FEET, (p[1] + shift[1]) * FEET, (p[2] + shift[2]) * FEET)
+
+
+def pick(collector_class, name, label):
+    """The element of a class with this name, else the first one; None (and a message) when there is none."""
+    items = list(FilteredElementCollector(doc).OfClass(collector_class).ToElements())
+    if not items:
+        return None, "no %s in the project" % label
+    if name:
+        for e in items:
+            if e.Name == name:
+                return e, None
+        return None, "%s '%s' not found (available: %s)" % (label, name, ", ".join(sorted(set(e.Name for e in items))))
+    return items[0], None
+
+
+def nearest_connector(element, point):
+    """The connector of a pipe closest to a point."""
+    best, d = None, 1e9
+    for c in element.ConnectorManager.Connectors:
+        dd = c.Origin.DistanceTo(point)
+        if dd < d:
+            best, d = c, dd
+    return best
+
+
+def find_symbol(category, name):
+    """A family type whose name matches the profile name ignoring case and spaces ('HEA 140' = 'HEA140')."""
+    want = name.replace(" ", "").lower()
+    for s in FilteredElementCollector(doc).OfClass(FamilySymbol).OfCategory(category).ToElements():
+        full = (s.FamilyName + s.Name).replace(" ", "").lower()
+        if s.Name.replace(" ", "").lower() == want or want in full:
+            return s
+    return None
+
+
+def section_angle(a, b, xdir, vertical):
+    """Cross-section rotation (radians) from the file's section direction. ydir = axis x xdir is the section's 'up'.
+    Beams start with 'up' = world Z; columns start with 'up' = world Y. CHECK the first beam/column in Revit."""
+    ax = [b[i] - a[i] for i in range(3)]
+    ln = math.sqrt(sum(v * v for v in ax)) or 1.0
+    ax = [v / ln for v in ax]
+    y = [ax[1] * xdir[2] - ax[2] * xdir[1], ax[2] * xdir[0] - ax[0] * xdir[2], ax[0] * xdir[1] - ax[1] * xdir[0]]
+    ref = [0.0, 1.0, 0.0] if vertical else [0.0, 0.0, 1.0]
+    d = sum(ref[i] * ax[i] for i in range(3))
+    up = [ref[i] - d * ax[i] for i in range(3)]
+    ul = math.sqrt(sum(v * v for v in up)) or 1.0
+    up = [v / ul for v in up]
+    c = sum(up[i] * y[i] for i in range(3))
+    cr = [up[1] * y[2] - up[2] * y[1], up[2] * y[0] - up[0] * y[2], up[0] * y[1] - up[1] * y[0]]
+    s = sum(cr[i] * ax[i] for i in range(3))
+    return math.atan2(s, c)
+
+
+path = IN[0]
+shift = list(IN[1]) if len(IN) > 1 and IN[1] else [0.0, 0.0, 0.0]
+type_name = IN[2] if len(IN) > 2 else None
+system_name = IN[3] if len(IN) > 3 else None
+level_name = IN[4] if len(IN) > 4 else None
+
+report = []
+result = report
+try:
+    with io.open(path, "r", encoding="utf-8") as f:
+        model = parse(f.read())
+    report.append("base point (survey, m): %s" % model["base"])
+
+    pipe_type, e1 = pick(PipeType, type_name, "pipe type")
+    system, e2 = pick(PipingSystemType, system_name, "piping system type")
+    levels = sorted(FilteredElementCollector(doc).OfClass(Level).ToElements(), key=lambda l: l.Elevation)
+    level = [l for l in levels if l.Name == level_name][0] if level_name and [l for l in levels if l.Name == level_name] else (levels[0] if levels else None)
+    need_pipes = len(model["pipes"]) > 0
+    problems = [e for e in (e1, e2) if e] if need_pipes else []
+    if need_pipes and level is None:
+        problems.append("no level in the project")
+    if problems:
+        report.append("NOTHING CREATED: " + "; ".join(problems))
+    else:
+        TransactionManager.Instance.EnsureInTransaction(doc)
+        made = {}
+        # 1. straight pipes
+        for i, p in sorted(model["pipes"].items()):
+            try:
+                pipe = Pipe.Create(doc, system.Id, pipe_type.Id, level.Id, pt(p["a"], shift), pt(p["b"], shift))
+                # Revit's diameter is the NOMINAL size (DN); the file also has the outer diameter for non-DN pipes
+                pipe.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(p["nominal"] / 304.8)
+                made[i] = pipe
+            except Exception as e:
+                report.append("pipe %d (%s) not created: %s" % (i, p["name"], e))
+        report.append("pipes created: %d of %d" % (len(made), len(model["pipes"])))
+        doc.Regenerate()
+        # 2. elbows: the file puts both pipe ends at the corner
+        ne = 0
+        for (a, b) in model["elbows"]:
+            try:
+                pa, pb = made[a[0]], made[b[0]]
+                ca = nearest_connector(pa, pt(model["pipes"][a[0]]["a" if a[1] == 0 else "b"], shift))
+                cb = nearest_connector(pb, pt(model["pipes"][b[0]]["a" if b[1] == 0 else "b"], shift))
+                doc.Create.NewElbowFitting(ca, cb)
+                ne += 1
+            except Exception as e:
+                report.append("elbow between pipes %d and %d not created: %s" % (a[0], b[0], e))
+        # 3. tees: the run is two pipes meeting at the junction, the branch ends there too.
+        #    Revit only makes a tee for a 90 degree branch; others are reported, the pipes stay.
+        nt = 0
+        for (run, br) in model["tees"]:
+            try:
+                r0, r1, bp = made[run[0]], made[run[1]], made[br[0]]
+                junction = pt(model["pipes"][run[0]]["b"], shift)
+                doc.Create.NewTeeFitting(nearest_connector(r0, junction), nearest_connector(r1, junction), nearest_connector(bp, junction))
+                nt += 1
+            except Exception as e:
+                report.append("tee at pipes %d/%d/%d not created (a branch not at 90 degrees cannot be made by the API; add it by hand): %s" % (run[0], run[1], br[0], e))
+        report.append("elbows: %d of %d, tees: %d of %d" % (ne, len(model["elbows"]), nt, len(model["tees"])))
+        # 4. beams and columns, from family types named like the profile
+        nf = 0
+        for i, fr in sorted(model["frames"].items()):
+            column = fr["role"] == "column"
+            sym = find_symbol(BuiltInCategory.OST_StructuralColumns if column else BuiltInCategory.OST_StructuralFraming, fr["name"])
+            if sym is None:
+                report.append("%s %s: no family type with this name; load it and run again" % (fr["role"], fr["name"]))
+                continue
+            try:
+                if not sym.IsActive:
+                    sym.Activate()
+                    doc.Regenerate()
+                a, b = pt(fr["a"], shift), pt(fr["b"], shift)
+                ang = section_angle(fr["a"], fr["b"], fr.get("xdir", [1, 0, 0]), column)
+                if column:
+                    low, high = (a, b) if a.Z <= b.Z else (b, a)
+                    inst = doc.Create.NewFamilyInstance(low, sym, level, StructuralType.Column)
+                    inst.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM).Set(low.Z - level.Elevation)
+                    inst.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM).Set(level.Id)
+                    inst.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM).Set(high.Z - level.Elevation)
+                    ElementTransformUtils.RotateElement(doc, inst.Id, Line.CreateBound(low, XYZ(low.X, low.Y, low.Z + 1.0)), ang)
+                else:
+                    inst = doc.Create.NewFamilyInstance(Line.CreateBound(a, b), sym, level, StructuralType.Beam)
+                    p = inst.get_Parameter(BuiltInParameter.STRUCTURAL_BEND_DIR_ANGLE)
+                    if p is not None and not p.IsReadOnly:
+                        p.Set(ang)
+                nf += 1
+            except Exception as e:
+                report.append("%s %s not created: %s" % (fr["role"], fr["name"], e))
+        report.append("beams and columns created: %d of %d" % (nf, len(model["frames"])))
+        TransactionManager.Instance.TransactionTaskDone()
+except Exception as e:
+    try:
+        TransactionManager.Instance.ForceCloseTransaction()
+    except Exception:
+        pass
+    report.append("STOPPED: %s" % e)
+
+OUT = report

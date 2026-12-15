@@ -1,0 +1,27 @@
+# Checks the file reader of pointloom_to_revit.py without Revit: python scripts/test_pointloom_to_revit.py [file.revit.txt]
+import sys, os
+src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pointloom_to_revit.py"), encoding="utf-8").read()
+ns = {}
+exec(src.split("# --- parse start")[1].split("# --- parse end")[0].split("\n", 1)[1], ns)
+parse = ns["parse"]
+
+sample = "\n".join([
+    "pointloom-revit\t1", "base\t436000.000\t919000.000\t12.000",
+    "pipe\t0\tDN200\t200.0\t219.1\t0\t0\t0\t1\t0\t0", "pipe\t1\tDN200\t200.0\t219.1\t1\t0\t0\t1\t2\t0",
+    "elbow\t0\t1\t1\t0", "tee\t0\t1\t1\t1",
+    "frame\t5\tcolumn\tHEA 140\ti\t133.0\t140.0\t5.5\t8.5\t1\t1\t0\t1\t1\t3", "xdir\t5\t1.000000\t0.000000\t0.000000"])
+m = parse(sample)
+assert m["base"] == [436000.0, 919000.0, 12.0] and len(m["pipes"]) == 2
+assert m["elbows"] == [((0, 1), (1, 0))] and m["tees"] == [((0, 1), (1, 1))]
+f = m["frames"][5]
+assert f["role"] == "column" and f["sizes"] == [133.0, 140.0, 5.5, 8.5] and f["b"] == [1.0, 1.0, 3.0] and f["xdir"] == [1.0, 0.0, 0.0]
+for bad in ("nothing", "pointloom-revit\t1\npipe\t0\tDN200", "pointloom-revit\t1\nwhat\t1"):
+    try:
+        parse(bad)
+        raise SystemExit("should have failed: %r" % bad)
+    except ValueError:
+        pass
+if len(sys.argv) > 1:
+    real = parse(open(sys.argv[1], encoding="utf-8").read())
+    print("real file:", len(real["pipes"]), "pipes,", len(real["elbows"]), "elbows,", len(real["tees"]), "tees,", len(real["frames"]), "frames")
+print("ok")

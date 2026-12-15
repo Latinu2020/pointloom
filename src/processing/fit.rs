@@ -404,7 +404,16 @@ fn trim(m: &mut Member, at_start: bool, to: P3) {
     }
 }
 
+/// Moves `m` sideways, not along its axis, so that its axis passes through `p`: the pipes of a fitting must truly meet.
+fn aim(m: &mut Member, p: P3) {
+    let t = dot(sub(p, m.start), m.axis);
+    let foot = add(m.start, mul(m.axis, t));
+    m.start = add(m.start, sub(p, foot));
+}
+
 fn elbow(a: &mut Member, b: &mut Member, p: P3) -> Result<Fitting, &'static str> {
+    aim(a, p);
+    aim(b, p);
     let ((u, sa), (w, sb)) = (leaving(a, p), leaving(b, p));
     let bend = std::f64::consts::PI - dot(u, w).clamp(-1.0, 1.0).acos();
     if bend < 1f64.to_radians() {
@@ -429,6 +438,7 @@ fn elbow(a: &mut Member, b: &mut Member, p: P3) -> Result<Fitting, &'static str>
 }
 
 fn tee(run: &mut Member, branch: &mut Member, at: P3) -> Result<Fitting, &'static str> {
+    aim(branch, at);
     let (dr, dbr) = (run.item.sec.diag(), branch.item.sec.diag());
     let reach = 0.5 * (dr + dbr);
     let (w, sb) = leaving(branch, at);
@@ -439,6 +449,161 @@ fn tee(run: &mut Member, branch: &mut Member, at: P3) -> Result<Fitting, &'stati
     }
     trim(branch, sb, to);
     Ok(Fitting::Tee { run: run.item.clone(), branch: branch.item.clone(), at, run_dir: run.axis, branch_dir: w, reach })
+}
+
+/// A pipe found by the automatic detection, as a catalogue member (pipes in the scan are cylinders, so the circle is exact).
+pub fn detected_pipe(o: &super::detect::Object) -> Option<Member> {
+    use super::catalog::nearest_pipe;
+    let super::detect::Shape::Pipe { a, b, r } = o.shape else { return None };
+    let (a, b) = (a.map(|c| c as f64), b.map(|c| c as f64));
+    let d = 2.0 * r as f64;
+    let item = nearest_pipe(d).unwrap_or(Item { name: format!("D{:.0}", d * 1000.0), sec: Section::Circle { d } });
+    let axis = unit(sub(b, a));
+    let xdir = unit(cross(axis, if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
+    let length = dot(sub(b, a), sub(b, a)).sqrt();
+    Some(Member { role: Role::Pipe, item, start: a, axis, xdir, length, rms: o.rms as f64, covered: 1.0 })
+}
+
+/// True when `a` lies along `b`: parallel, on its axis, and over half of the shorter one's length shared.
+pub fn same_run(a: &Member, b: &Member) -> bool {
+    if dot(a.axis, b.axis).abs() < 0.98 {
+        return false;
+    }
+    let off = |p: P3| {
+        let t = dot(sub(p, b.start), b.axis);
+        let q = sub(sub(p, b.start), mul(b.axis, t));
+        dot(q, q).sqrt()
+    };
+    let t = |p: P3| dot(sub(p, b.start), b.axis);
+    let end = add(a.start, mul(a.axis, a.length));
+    let (t0, t1) = (t(a.start).min(t(end)), t(a.start).max(t(end)));
+    let shared = (t1.min(b.length) - t0.max(0.0)).max(0.0);
+    let mid = mul(add(a.start, end), 0.5);
+    off(mid) < 0.5 * b.item.sec.diag() + 0.05 && shared > 0.5 * a.length.min(b.length)
+}
+
+impl Fitting {
+    /// Where the axes of an elbow's two pipes cross: the tangent point plus the bend's tangent length along its direction.
+    pub fn corner(&self) -> Option<P3> {
+        let Fitting::Elbow { start, dir, centre, angle, .. } = self else { return None };
+        let d = sub(*start, *centre);
+        Some(add(*start, mul(*dir, dot(d, d).sqrt() * (angle / 2.0).tan())))
+    }
+}
+
+/// Where the fittings join pipes: the end of every pipe piece they cover.
+pub fn ports(f: &Fitting) -> Vec<P3> {
+    match f {
+        Fitting::Elbow { start, centre, normal, angle, .. } => {
+            vec![*start, add(*centre, turn(sub(*start, *centre), *normal, *angle))]
+        }
+        Fitting::Tee { at, run_dir, branch_dir, reach, .. } => vec![add(*at, mul(*run_dir, *reach)), sub(*at, mul(*run_dir, *reach)), add(*at, mul(*branch_dir, *reach))],
+    }
+}
+
+/// How far the axes of `a` and `b` pass from each other, the point on `a`, and where both points lie along their axes.
+fn meet(a: &Member, b: &Member) -> Option<(f64, P3, f64, f64)> {
+    let w0 = sub(a.start, b.start);
+    let (ab, ad, bd) = (dot(a.axis, b.axis), dot(a.axis, w0), dot(b.axis, w0));
+    let den = 1.0 - ab * ab;
+    if den < 1e-4 {
+        return None;
+    }
+    let (ta, tb) = ((ab * bd - ad) / den, (bd - ab * ad) / den);
+    let (pa, pb) = (add(a.start, mul(a.axis, ta)), add(b.start, mul(b.axis, tb)));
+    Some((dot(sub(pa, pb), sub(pa, pb)).sqrt(), pa, ta, tb))
+}
+
+/// How far past its nearer end `m` the point at `t` along it lies (negative when inside the pipe), and whether that end is the start.
+fn past_end(m: &Member, t: f64) -> (f64, bool) {
+    if t < m.length / 2.0 {
+        (-t, true)
+    } else {
+        (t - m.length, false)
+    }
+}
+
+/// Joins the pipes that meet by themselves: an elbow where two pipes of one size come to a corner, a tee where a pipe
+/// ends on the side of a larger or equal one. Pipe ends that already have a fitting are left alone, so running it
+/// twice adds nothing. Only pipes `use_it` accepts are looked at. Returns the fittings made.
+pub fn auto_connect(members: &mut [Member], fittings: &[Fitting], use_it: &dyn Fn(&Member) -> bool) -> Vec<Fitting> {
+    let taken: Vec<P3> = fittings.iter().flat_map(ports).collect();
+    // an end is busy when a fitting already covers it; ends made busy here are remembered by pipe and end
+    let busy = |m: &Member, start: bool| {
+        let e = if start { m.start } else { add(m.start, mul(m.axis, m.length)) };
+        taken.iter().any(|p| dot(sub(*p, e), sub(*p, e)) < 0.015 * 0.015)
+    };
+    let mut used: Vec<(usize, bool)> = Vec::new();
+    let mut made = Vec::new();
+    let pipes: Vec<usize> = (0..members.len()).filter(|&i| members[i].role == Role::Pipe && use_it(&members[i])).collect();
+    let mut elbows = Vec::new();
+    let mut tees = Vec::new();
+    for (x, &i) in pipes.iter().enumerate() {
+        for &j in &pipes[x + 1..] {
+            let (a, b) = (&members[i], &members[j]);
+            let Some((gap, p, ta, tb)) = meet(a, b) else { continue };
+            let (da, db) = (a.item.sec.diag(), b.item.sec.diag());
+            if gap > 0.25 * da.min(db) + 0.03 {
+                continue;
+            }
+            let (oa, sa) = past_end(a, ta);
+            let (ob, sb) = past_end(b, tb);
+            let ang = dot(a.axis, b.axis).abs().clamp(0.0, 1.0).acos();
+            // elbow: both pipes come to the corner, about a bend's tangent length from it at most
+            if a.item.name == b.item.name && ang.to_degrees() > 10.0 {
+                let (u, _) = leaving(a, p);
+                let (w, _) = leaving(b, p);
+                let bend = std::f64::consts::PI - dot(u, w).clamp(-1.0, 1.0).acos();
+                let reach = 1.5 * da * (bend / 2.0).tan() + 0.3 + da / 2.0;
+                if bend.to_degrees() > 10.0 && bend.to_degrees() < 100.0 && oa > -0.05 && ob > -0.05 && oa < reach && ob < reach {
+                    elbows.push((oa + ob, i, sa, j, sb, gap));
+                    continue;
+                }
+            }
+            // tee: one pipe's end near the side of the other, a good angle to it
+            for (run, br, tr, ob, sb, dr, dbr) in [(i, j, ta, ob, sb, da, db), (j, i, tb, oa, sa, db, da)] {
+                let side = tr > dr && tr < members[run].length - dr;
+                if side && dbr <= dr + 0.001 && ob > -0.05 && ob < 0.4 + dr / 2.0 && dot(members[run].axis, members[br].axis).abs() < 0.87 {
+                    tees.push((ob, run, br, sb, gap));
+                }
+            }
+        }
+    }
+    elbows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // a pipe is moved sideways to meet its fitting; that would pull away a fitting already at its other end
+    for (_, i, sa, j, sb, gap) in elbows {
+        if used.contains(&(i, sa)) || used.contains(&(j, sb)) || busy(&members[i], sa) || busy(&members[j], sb) {
+            continue;
+        }
+        if gap / 2.0 > 0.01 && (used.contains(&(i, !sa)) || used.contains(&(j, !sb)) || busy(&members[i], !sa) || busy(&members[j], !sb)) {
+            continue;
+        }
+        let (mut a, mut b) = (members[i].clone(), members[j].clone());
+        if let Ok(f) = connect(&mut a, &mut b) {
+            (members[i], members[j]) = (a, b);
+            used.extend([(i, sa), (j, sb)]);
+            made.push(f);
+        }
+    }
+    tees.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, run, br, sb, gap) in tees {
+        if used.contains(&(br, sb)) || busy(&members[br], sb) {
+            continue;
+        }
+        if gap > 0.01 && (used.contains(&(br, !sb)) || busy(&members[br], !sb)) {
+            continue;
+        }
+        let (mut a, mut b) = (members[run].clone(), members[br].clone());
+        if let Ok(f) = connect(&mut a, &mut b) {
+            // connect decides which of the two is the run; only accept the one we meant
+            if matches!(&f, Fitting::Tee { run: r, .. } if r.name == members[run].item.name) {
+                (members[run], members[br]) = (a, b);
+                used.push((br, sb));
+                made.push(f);
+            }
+        }
+    }
+    made
 }
 
 /// Settles a section placed by hand onto the points near it: within a few centimetres and degrees of where it is.
@@ -795,6 +960,44 @@ mod tests {
     fn pipe(start: P3, axis: P3, length: f64) -> Member {
         let it = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
         Member { role: Role::Pipe, item: it, start, axis: unit(axis), xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 0.0 }
+    }
+
+    fn dn(n: &str) -> Item {
+        Family::Pipe.items().into_iter().find(|i| i.name == n).unwrap()
+    }
+    fn run(start: P3, axis: P3, length: f64) -> Member {
+        Member { item: dn("DN200"), ..pipe(start, axis, length) }
+    }
+
+    #[test]
+    fn pipes_that_meet_are_joined_once() {
+        // an L: the pipes stop a little short of the corner, as a scan leaves them
+        let mut l = vec![run([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 4.9), run([0.05, 0.1, 0.0], [0.0, 1.0, 0.0], 4.0)];
+        let f = auto_connect(&mut l, &[], &|_| true);
+        assert!(f.len() == 1 && matches!(f[0], Fitting::Elbow { .. }), "{f:?}");
+        // a second run adds nothing: the ends now sit on the fitting
+        assert!(auto_connect(&mut l, &f, &|_| true).is_empty());
+        // a T: the branch stops 4 cm short of the run
+        let mut t = vec![run([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0), run([0.0, 3.0, 0.0], [0.0, -1.0, 0.0], 2.96)];
+        let f = auto_connect(&mut t, &[], &|_| true);
+        assert!(f.len() == 1 && matches!(f[0], Fitting::Tee { .. }), "{f:?}");
+        assert!(auto_connect(&mut t, &f, &|_| true).is_empty());
+        // far apart, parallel, or of different sizes at a corner: nothing
+        let mut far = vec![run([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 4.0), run([3.0, 1.0, 0.0], [0.0, 1.0, 0.0], 4.0)];
+        assert!(auto_connect(&mut far, &[], &|_| true).is_empty());
+        let mut par = vec![run([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 4.0), run([0.0, 0.4, 0.0], [1.0, 0.0, 0.0], 4.0)];
+        assert!(auto_connect(&mut par, &[], &|_| true).is_empty());
+        let mut odd = vec![run([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0), Member { item: dn("DN100"), ..pipe([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 4.0) }];
+        assert!(auto_connect(&mut odd, &[], &|_| true).is_empty());
+    }
+
+    #[test]
+    fn a_detected_pipe_that_lies_on_a_modelled_one_is_the_same_run() {
+        let a = run([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0);
+        assert!(same_run(&run([1.0, 0.01, 0.0], [1.0, 0.0, 0.0], 6.0), &a));
+        assert!(!same_run(&run([1.0, 0.5, 0.0], [1.0, 0.0, 0.0], 6.0), &a));
+        assert!(!same_run(&run([20.0, 0.0, 0.0], [1.0, 0.0, 0.0], 6.0), &a));
+        assert!(!same_run(&run([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 6.0), &a));
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod ifc;
 pub mod mesh;
 pub mod poisson;
 pub mod project;
+pub mod revit;
 mod semantic;
 pub mod surface;
 

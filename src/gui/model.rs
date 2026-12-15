@@ -5,6 +5,7 @@ use super::render::Solid;
 use super::theme::{bold, Palette};
 use crate::processing::catalog::{self, nearest_pipe, Family, Item, Section};
 use crate::processing::contour::Plane;
+use crate::processing::detect::Object;
 use crate::processing::fit::{self, Fitting, Member, Role};
 use crate::processing::Cloud;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke};
@@ -224,6 +225,55 @@ impl Modeller {
         self.members.push(m);
         self.selected = Some(self.members.len() - 1);
         self.inset = None;
+    }
+
+    fn mid_inside(&self, m: &Member) -> bool {
+        let h = m.length / 2.0;
+        self.inside(&[0, 1, 2].map(|k| (m.start[k] + m.axis[k] * h) as f32))
+    }
+
+    /// Takes the pipes found by the automatic detection as modelled pipes (in the section box, when it is on), leaving
+    /// out those already modelled. `shift` moves the detection's coordinates into the scan's.
+    pub fn adopt(&mut self, objects: &[Object], shift: [f64; 3]) {
+        let mut new: Vec<Member> = Vec::new();
+        let mut skipped = 0;
+        for mut m in objects.iter().filter_map(fit::detected_pipe) {
+            m.start = [0, 1, 2].map(|k| m.start[k] + shift[k]);
+            if !self.mid_inside(&m) || self.members.iter().chain(&new).any(|e| e.role == Role::Pipe && fit::same_run(&m, e)) {
+                skipped += 1;
+            } else {
+                new.push(m);
+            }
+        }
+        if new.is_empty() {
+            self.said = tr!(format!("Nicio țeavă nouă ({skipped} sărite: deja modelate sau în afara cutiei)."), format!("No new pipes ({skipped} skipped: already modelled or outside the box).")).into();
+            return;
+        }
+        self.keep();
+        self.said = tr!(format!("{} țevi preluate din detecție, {skipped} sărite. Verifică-le și corectează.", new.len()), format!("{} pipes taken from the detection, {skipped} skipped. Check them and correct.", new.len())).into();
+        self.members.extend(new);
+        self.selected = None;
+        self.inset = None;
+    }
+
+    /// Adds an elbow or a tee wherever pipes meet (in the section box, when it is on).
+    pub fn auto_join(&mut self) {
+        let mut members = self.members.clone();
+        let made = fit::auto_connect(&mut members, &self.fittings, &|m| self.mid_inside(m));
+        if made.is_empty() {
+            self.said = tr!("Nu găsesc țevi care să se întâlnească și să aibă nevoie de racord.", "No pipes meeting that need a fitting.").into();
+            return;
+        }
+        let elbows = made.iter().filter(|f| matches!(f, Fitting::Elbow { .. })).count();
+        self.keep();
+        self.said = tr!(format!("{elbows} coturi și {} teuri adăugate.", made.len() - elbows), format!("{elbows} elbows and {} tees added.", made.len() - elbows)).into();
+        self.members = members;
+        self.fittings.extend(made);
+        self.inset = None;
+    }
+
+    pub fn pipes(&self) -> usize {
+        self.members.iter().filter(|m| m.role == Role::Pipe).count()
     }
 
     /// Joins the selected and the second pipe with an elbow or a tee.
