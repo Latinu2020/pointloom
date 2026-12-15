@@ -16,6 +16,8 @@ enum Done {
     Mesh(Mesh, f32, f32),
     Saved(PathBuf),
     Found(Detection),
+    /// elements found in a batch
+    Members(Vec<crate::processing::fit::Member>),
     Contours(contour::Output),
 }
 
@@ -49,6 +51,8 @@ pub struct App {
     project: Option<String>,
     /// the modelling tab asked for the detected pipes while the detection was still to run
     adopt_pending: bool,
+    /// the slabs were asked for while the detection was still to run
+    slabs_pending: bool,
     /// when the work was last saved by itself, and what was written
     autosaved: (f64, String),
     /// what the renderer holds of the modelled elements
@@ -109,6 +113,7 @@ impl App {
             sbox: Default::default(),
             project: None,
             adopt_pending: false,
+            slabs_pending: false,
             autosaved: (0.0, String::new()),
             solids: Vec::new(),
             contours: false,
@@ -215,7 +220,14 @@ impl App {
                 }
                 self.cloud = Some(c);
                 self.scene.cam.fit(self.core[0], self.core[1]);
-                if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
+                if let (true, Ok(name)) = (self.shot.is_some(), std::env::var("POINTLOOM_EXTRACT")) {
+                    // tests: choose a family by name and extract it from the whole scan
+                    if let Some(f) = crate::processing::catalog::Family::all().into_iter().find(|f| f.name() == name) {
+                        self.model.choose(f);
+                    }
+                    (self.modelling, self.contours) = (true, false);
+                    self.extract_elements();
+                } else if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
                     // tests: detect, take the pipes, join them
                     (self.modelling, self.contours) = (true, false);
                     self.adopt();
@@ -245,6 +257,9 @@ impl App {
             Ok(Done::Found(d)) => {
                 self.message = tr!(format!("{} obiecte găsite (puncte la {:.1} cm)", d.objects.len(), d.spacing * 100.0), format!("{} objects found (points at {:.1} cm)", d.objects.len(), d.spacing * 100.0));
                 self.detection = Some(d);
+                if std::mem::take(&mut self.slabs_pending) {
+                    self.extract_elements();
+                }
                 if std::mem::take(&mut self.adopt_pending) {
                     self.adopt();
                     if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
@@ -265,6 +280,10 @@ impl App {
                 if let (true, Ok(path), Some(c)) = (self.shot.is_some(), std::env::var("POINTLOOM_DXF"), &self.cloud) {
                     self.message = format!("{:?}", dxf::write_polylines(&self.plan.polys(c.origin), Path::new(&path)));
                 }
+            }
+            Ok(Done::Members(found)) => {
+                self.model.adopt_members(found);
+                self.message = self.model.said().to_string();
             }
             Ok(Done::Saved(p)) => self.message = tr!(format!("Salvat: {}", p.display()), format!("Saved: {}", p.display())),
             Err(_) if stopped => self.message = tr!("Oprit", "Stopped").into(),
@@ -352,6 +371,37 @@ impl App {
         };
         let shift = [0, 1, 2].map(|k| d.origin[k] - c.origin[k]);
         self.model.adopt(&d.objects, shift);
+    }
+
+    /// Every steel profile of the chosen family, or the slabs of the detected floors, in the background.
+    fn extract_elements(&mut self) {
+        use crate::processing::{catalog::Family, detect::{Kind, Shape}, place};
+        let Some(cloud) = self.cloud.clone() else { return };
+        let b = self.model.batch();
+        if b.family == Family::Slab {
+            let Some(d) = &self.detection else {
+                self.slabs_pending = true;
+                return self.find();
+            };
+            let shift = [0, 1, 2].map(|k| d.origin[k] - cloud.origin[k]);
+            let at: Vec<[f64; 3]> = d
+                .objects
+                .iter()
+                .filter(|o| o.kind == Kind::Floor)
+                .filter_map(|o| if let Shape::Plane { corners } = o.shape { Some(corners) } else { None })
+                .map(|c| [0, 1, 2].map(|k| c.iter().map(|q| q[k] as f64).sum::<f64>() / 4.0 + shift[k]))
+                .collect();
+            self.run(move |cancel, say| {
+                say(0.5, tr!("Fac plăcile din pardoseli", "Making slabs from the floors"));
+                Ok(Done::Members(place::slabs(&cloud, &at, b.tol, b.thick, &b.existing, &b.keep(), cancel)))
+            });
+            return;
+        }
+        self.run(move |cancel, say| {
+            let keep = b.keep();
+            let spec = place::Spec { family: b.family, size: b.size, axis: None, tol: b.tol, gap: b.gap, min_cover: 0.3, keep: &keep };
+            Ok(Done::Members(place::steel(&cloud, &spec, &b.existing, cancel, say)))
+        });
     }
 
     fn find(&mut self) {
@@ -663,6 +713,22 @@ impl App {
                     let idle = self.job.is_none() && self.cloud.is_some();
                     if ui.add_enabled_ui(idle, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Preia țevile detectate", icon::CUBE_FOCUS), format!("{}  Take the detected pipes", icon::CUBE_FOCUS))))).inner.clicked() {
                         self.adopt();
+                    }
+                    {
+                        use crate::processing::catalog::Family;
+                        let f = self.model.family();
+                        let (label, hint) = match f {
+                            Family::Pipe => (None, ""),
+                            Family::Wall => (None, ""),
+                            Family::Slab => (Some(tr!("Plăci din pardoselile detectate", "Slabs from the detected floors").to_string()), tr!("Fiecare pardoseală găsită devine o placă (grosimea aleasă mai sus, Auto = 20 cm). Conturul e dreptunghiul pardoselii văzute: o pardoseală în L va fi acoperită în plus.", "Each floor found becomes a slab (the thickness chosen above, Auto = 20 cm). The outline is the rectangle around the floor seen: an L-shaped floor is over-covered.")),
+                            _ => (Some(format!("{}: {}", tr!("Extrage automat", "Extract automatically"), f.name())), tr!("Caută în tot norul profile din familia aleasă mai sus (mărimea cea mai potrivită din familie, sau cea aleasă). Rulează în fundal; țevile preluate înainte sunt ocolite. Verifică rezultatul: HEA, HEB și IPE de aceeași înălțime diferă doar prin câțiva mm la talpă.", "Looks through the whole scan for profiles of the family chosen above (the best fitting size of the family, or the one chosen). Runs in the background; pipes taken before are left alone. Check the result: HEA, HEB and IPE of one depth differ only a few mm in the flange.")),
+                        };
+                        if let Some(label) = label {
+                            ui.label(RichText::new(hint).size(12.0).color(p.dim));
+                            if ui.add_enabled_ui(idle, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(format!("{}  {label}", icon::MAGIC_WAND)))).inner.clicked() {
+                                self.extract_elements();
+                            }
+                        }
                     }
                     if ui.add_enabled_ui(self.model.pipes() >= 2, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Racordează automat", icon::PLUGS_CONNECTED), format!("{}  Join automatically", icon::PLUGS_CONNECTED))))).inner.clicked() {
                         self.model.auto_join();

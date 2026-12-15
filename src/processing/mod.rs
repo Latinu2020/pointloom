@@ -7,6 +7,7 @@ pub mod export;
 pub mod fit;
 pub mod ifc;
 pub mod mesh;
+pub mod place;
 pub mod poisson;
 pub mod project;
 pub mod revit;

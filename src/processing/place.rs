@@ -1,0 +1,308 @@
+//! Puts catalogue elements on a scan: the one under a click, and in a batch every steel profile or slab the scan has.
+//! Both go through the same code, so a batch finds what a click would.
+use super::catalog::{nearest_pipe, Family, Item, Section};
+use super::cloud::Cloud;
+use super::contour::Plane;
+use super::fit::{self, Member, Role};
+use nalgebra::Vector3;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Why nothing was placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// the patch is flat: the direction of the element cannot be told from the normals
+    Flat,
+    /// the section does not fit the points there
+    NoFit,
+    /// the section does not continue along the scan
+    NoExtent,
+}
+
+/// What to place and how.
+pub struct Spec<'a> {
+    pub family: Family,
+    /// a size of the family; None picks the best fitting one
+    pub size: Option<usize>,
+    /// the element's direction; None finds it from the surface normals
+    pub axis: Option<[f64; 3]>,
+    pub tol: f64,
+    /// the longest gap the element may have in the scan and still be one
+    pub gap: f64,
+    /// the least share of the outline the points must cover for the fit to count (a click takes any, a batch asks more)
+    pub min_cover: f64,
+    /// points outside a section box are left out
+    pub keep: &'a (dyn Fn(&[f32; 3]) -> bool + Sync),
+}
+
+/// A cut across `n` through `o`, whose x and y axes are chosen so that z is up (or y when `n` is nearly vertical).
+pub fn across(o: [f64; 3], n: [f64; 3]) -> Plane {
+    let n = Vector3::from(n).normalize();
+    let up = if n.z.abs() < 0.9 { Vector3::z() } else { Vector3::y() };
+    let v = (up - n * up.dot(&n)).normalize();
+    Plane { origin: Vector3::from(o), u: v.cross(&n), v, n }
+}
+
+/// The points within `half` of the plane, in its axes, that `keep` accepts.
+pub fn slice(cloud: &Cloud, pl: &Plane, half: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Vec<[f32; 2]> {
+    let f = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
+    let (o, u, v, n) = (f(pl.origin), f(pl.u), f(pl.v), f(pl.n));
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    cloud
+        .near_plane(o, n, half as f32)
+        .into_par_iter()
+        .flat_map_iter(|c| c.iter())
+        .filter(|p| keep(&p.pos))
+        .filter_map(|p| {
+            let d = [p.pos[0] - o[0], p.pos[1] - o[1], p.pos[2] - o[2]];
+            ((dot(d, n) as f64).abs() <= half).then(|| [dot(d, u), dot(d, v)])
+        })
+        .collect()
+}
+
+/// The scan points within 0.6 m of `at` (a cube), that `keep` accepts.
+fn around(cloud: &Cloud, at: [f64; 3], keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Vec<[f64; 3]> {
+    let (lo, hi) = (at.map(|c| c as f32 - 0.61), at.map(|c| c as f32 + 0.61));
+    cloud.near_box(lo, hi).into_iter().flatten().filter(|p| keep(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (0..3).all(|k| (p[k] - at[k]).abs() < 0.6)).collect()
+}
+
+/// The element of `spec.family` on the scan point `at` (local coordinates).
+pub fn member(cloud: &Cloud, at: [f64; 3], spec: &Spec) -> Result<Member, Why> {
+    let axis = match (spec.axis, spec.family) {
+        (Some(a), _) => a,
+        (None, Family::Wall) => [0.0, 0.0, 1.0],
+        (None, _) => fit::axis_at(&around(cloud, at, spec.keep), at).ok_or(Why::Flat)?,
+    };
+    let pl = across(at, axis);
+    let pts: Vec<[f64; 2]> = slice(cloud, &pl, 0.025, spec.keep).iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+    let (guess, tol) = ([0.0, 0.0], spec.tol);
+    let fitted: Option<(Item, fit::Fit)> = match (spec.family, spec.size) {
+        (Family::Wall, _) => fit::wall(&pts, guess, tol),
+        (f, Some(i)) => f.items().get(i).and_then(|it| fit::fit(&it.sec, &pts, guess, tol).map(|r| (it.clone(), r))),
+        (Family::Pipe, None) => fit::circle(&pts, guess, 1.0, tol).and_then(|(c, r)| {
+            let it = nearest_pipe(2.0 * r).unwrap_or(Item { name: format!("D{:.0}", 2000.0 * r), sec: Section::Circle { d: 2.0 * r } });
+            fit::fit(&it.sec, &pts, c, tol).map(|f| (it, f))
+        }),
+        (f, None) => fit::fit_best(f, &pts, guess, tol),
+    };
+    let (item, f) = fitted.filter(|(_, f)| f.covered >= spec.min_cover).ok_or(Why::NoFit)?;
+    let (t0, t1) = fit::extent(cloud, &pl, &item.sec, f.centre, f.angle, tol, spec.gap, spec.keep).ok_or(Why::NoExtent)?;
+    let role = match spec.family {
+        Family::Pipe => Role::Pipe,
+        Family::Wall => Role::Wall,
+        _ if axis[2].abs() > 0.9 => Role::Column,
+        _ => Role::Beam,
+    };
+    Ok(fit::member(role, item, &f, &pl, t0, t1))
+}
+
+/// The floor slab under `at`: its top on the scanned floor, its outline where the floor has points, `thick` metres thick.
+pub fn slab(cloud: &Cloud, at: [f64; 3], tol: f64, thick: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Option<Member> {
+    let near: Vec<[f64; 3]> = cloud
+        .near_box([f32::MIN, f32::MIN, at[2] as f32 - 0.11], [f32::MAX, f32::MAX, at[2] as f32 + 0.11])
+        .into_iter()
+        .flatten()
+        .filter(|p| keep(&p.pos))
+        .map(|p| p.pos.map(|c| c as f64))
+        .filter(|p| (p[2] - at[2]).abs() < 0.1)
+        .collect();
+    let (c, dir, len, wid, share) = fit::slab(&near, at, tol)?;
+    // how far the floor points stray from the level found
+    let on: Vec<f64> = near.iter().filter(|p| (p[2] - c[2]).abs() < 2.0 * tol + 0.01).map(|p| p[2] - c[2]).collect();
+    let rms = (on.iter().map(|d| d * d).sum::<f64>() / on.len().max(1) as f64).sqrt();
+    Some(Member {
+        role: Role::Slab,
+        item: Item { name: format!("{} {:.0} cm", tr!("Placă", "Slab"), thick * 100.0), sec: Section::Rect { w: wid, h: thick } },
+        start: [c[0] - dir[0] * len / 2.0, c[1] - dir[1] * len / 2.0, c[2] - thick / 2.0],
+        axis: dir,
+        xdir: [-dir[1], dir[0], 0.0],
+        length: len,
+        rms,
+        covered: share,
+    })
+}
+
+/// True when the scan really shows `m` along its length: at least 70 % of up to twelve cuts across it have the points
+/// of at least a third of the outline, and no more points beside the outline than on it. A floor, a plate or a big
+/// pipe passes the fit at one place by chance, but not this.
+fn supported(cloud: &Cloud, m: &Member, tol: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> bool {
+    let sec = &m.item.sec;
+    // points along the outline, 1.5 cm apart
+    let poly = sec.outline();
+    let mut samples: Vec<[f64; 2]> = Vec::new();
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        let n = (((b[0] - a[0]).hypot(b[1] - a[1])) / 0.015).ceil().max(1.0) as usize;
+        samples.extend((0..n).map(|k| [a[0] + (b[0] - a[0]) * k as f64 / n as f64, a[1] + (b[1] - a[1]) * k as f64 / n as f64]));
+    }
+    let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
+    let y = a.cross(&x);
+    let window = 0.75 * sec.diag();
+    let stations = ((m.length / 0.3) as usize).clamp(3, 12);
+    let mut ok = 0;
+    for i in 0..stations {
+        let at = Vector3::from(m.start) + a * (m.length * (i as f64 + 0.5) / stations as f64);
+        let pl = Plane { origin: at, u: x, v: y, n: a };
+        let (mut on, mut off) = (0usize, 0usize);
+        let mut hit = vec![false; samples.len()];
+        for q in slice(cloud, &pl, 0.025, keep) {
+            let q = [q[0] as f64, q[1] as f64];
+            if q[0].abs() > window || q[1].abs() > window {
+                continue;
+            }
+            let c = sec.closest(q);
+            if (q[0] - c[0]).hypot(q[1] - c[1]) < tol {
+                on += 1;
+            } else {
+                off += 1;
+            }
+            for (h, s) in hit.iter_mut().zip(&samples) {
+                *h |= (q[0] - s[0]).hypot(q[1] - s[1]) < 2.0 * tol;
+            }
+        }
+        let seen = hit.iter().filter(|h| **h).count() as f64 / samples.len().max(1) as f64;
+        if seen >= 0.35 && off <= on {
+            ok += 1;
+        }
+    }
+    ok as f64 >= 0.7 * stations as f64
+}
+
+/// True when the point lies within the element's footprint: near its axis and between its ends.
+fn on_member(m: &Member, p: [f64; 3], slack: f64) -> bool {
+    let d = [p[0] - m.start[0], p[1] - m.start[1], p[2] - m.start[2]];
+    let t = d[0] * m.axis[0] + d[1] * m.axis[1] + d[2] * m.axis[2];
+    let off = (0..3).map(|k| (d[k] - m.axis[k] * t).powi(2)).sum::<f64>().sqrt();
+    t > -slack && t < m.length + slack && off < 0.6 * m.item.sec.diag() + slack
+}
+
+/// One point per 60 cm cube (a profile worth taking is over 1 m long, so it crosses several) of the scan, from a sample of every cell, on surfaces that are not flat (a floor or a wall
+/// is no steel profile), most crowded cubes first.
+fn seeds(cloud: &Cloud, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Vec<[f64; 3]> {
+    use std::collections::HashMap;
+    let mut cubes: HashMap<[i32; 3], ([f64; 3], u32)> = HashMap::new();
+    for c in cloud.chunks(|_, _| true) {
+        // the first points of a cell are an even sample of it
+        for p in c.iter().take(c.len().min(400)).filter(|p| keep(&p.pos)) {
+            let e = cubes.entry(p.pos.map(|v| (v / 0.6).floor() as i32)).or_insert((p.pos.map(|v| v as f64), 0));
+            e.1 += 1;
+        }
+    }
+    let mut list: Vec<([f64; 3], u32)> = cubes.into_values().filter(|c| c.1 >= 8).collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.into_par_iter().map(|c| c.0).filter(|&at| !flat_around(cloud, at, keep)).collect()
+}
+
+/// True when the points within 30 cm of `at` lie on one plane: the smallest spread of their covariance is tiny.
+fn flat_around(cloud: &Cloud, at: [f64; 3], keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> bool {
+    use nalgebra::{Matrix3, SymmetricEigen};
+    let (lo, hi) = (at.map(|c| c as f32 - 0.31), at.map(|c| c as f32 + 0.31));
+    let near: Vec<Vector3<f64>> = cloud
+        .near_box(lo, hi)
+        .into_iter()
+        .flatten()
+        .filter(|p| keep(&p.pos))
+        .map(|p| Vector3::new(p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64))
+        .filter(|p| (p - Vector3::from(at)).norm() < 0.3)
+        .step_by(7)
+        .collect();
+    if near.len() < 20 {
+        return true;
+    }
+    let mean = near.iter().sum::<Vector3<f64>>() / near.len() as f64;
+    let cov = near.iter().fold(Matrix3::zeros(), |s, p| s + (p - mean) * (p - mean).transpose());
+    let e = SymmetricEigen::new(cov).eigenvalues;
+    let (small, total) = (e.min(), e.sum());
+    small < 0.01 * total
+}
+
+/// Every steel profile of `spec.family` the scan has (best fitting size of the family, or `spec.size`), apart from where
+/// `existing` elements already are. Seeds are tried in waves in parallel; a seed on an element found by an earlier
+/// wave is not tried again. A profile is kept when it is at least 0.6 m long, its outline is seen for at least a
+/// third of its length around, and it is not the same run as one already found.
+pub fn steel(cloud: &Cloud, spec: &Spec, existing: &[Member], cancel: &AtomicBool, progress: &(dyn Fn(f32, &str) + Sync)) -> Vec<Member> {
+    progress(0.0, tr!("Caut puncte de pornire", "Looking for starting points"));
+    let all = seeds(cloud, spec.keep);
+    let mut found: Vec<Member> = Vec::new();
+    let mut todo: Vec<[f64; 3]> = all.iter().copied().filter(|&p| !existing.iter().any(|m| on_member(m, p, 0.1))).collect();
+    let total = todo.len().max(1);
+    while !todo.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let wave: Vec<[f64; 3]> = todo.drain(..todo.len().min(64)).collect();
+        let results: Vec<Option<Member>> = wave
+            .par_iter()
+            .map(|&at| member(cloud, at, spec).ok().filter(|m| m.length >= 1.0 && m.length >= 3.0 * m.item.sec.diag() && m.length < 60.0 && m.rms <= spec.tol && supported(cloud, m, spec.tol, spec.keep)))
+            .collect();
+        for m in results.into_iter().flatten() {
+            if !found.iter().chain(existing).any(|e| fit::same_run(&m, e)) {
+                found.push(m);
+            }
+        }
+        // seeds that lie on what was found are done
+        todo.retain(|&p| !found.iter().any(|m| on_member(m, p, 0.1)));
+        progress(1.0 - todo.len() as f32 / total as f32, &tr!(format!("{} profile găsite", found.len()), format!("{} profiles found", found.len())));
+    }
+    found
+}
+
+/// A slab for every floor point in `at` (one per detected floor), `thick` metres thick, skipping floors inside a slab
+/// already made or in `existing`.
+pub fn slabs(cloud: &Cloud, at: &[[f64; 3]], tol: f64, thick: f64, existing: &[Member], keep: &(dyn Fn(&[f32; 3]) -> bool + Sync), cancel: &AtomicBool) -> Vec<Member> {
+    let mut found: Vec<Member> = Vec::new();
+    for &p in at {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        // a floor already covered: inside the outline of a slab at the same level
+        let covered = found.iter().chain(existing).filter(|m| m.role == Role::Slab).any(|m| {
+            let Section::Rect { w, h } = m.item.sec else { return false };
+            let (d, c) = ([p[0] - m.start[0], p[1] - m.start[1]], m.axis);
+            let (t, side) = (d[0] * c[0] + d[1] * c[1], -d[0] * c[1] + d[1] * c[0]);
+            // the slab's start is the middle of its thickness: its top is half a thickness above
+            (p[2] - (m.start[2] + h / 2.0)).abs() < 0.05 && t > 0.0 && t < m.length && side.abs() < w / 2.0
+        });
+        if !covered {
+            found.extend(slab(cloud, p, tol, thick, keep));
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod on_a_real_scan {
+    use super::*;
+
+    /// POINTLOOM_SCAN=<file> POINTLOOM_FAMILY=HEA: seeds, time and what a batch finds.
+    #[test]
+    #[ignore]
+    fn real_scan_steel_batch() {
+        let Ok(path) = std::env::var("POINTLOOM_SCAN") else { return };
+        let name = std::env::var("POINTLOOM_FAMILY").unwrap_or("HEA".into());
+        let never = AtomicBool::new(false);
+        let cloud = Cloud::load(&[path.into()], &never, &|_, _| {}).unwrap();
+        let keep = |_: &[f32; 3]| true;
+        let t = std::time::Instant::now();
+        let all = seeds(&cloud, &keep);
+        println!("{} seeds in {:.1} s", all.len(), t.elapsed().as_secs_f32());
+        let family = Family::all().into_iter().find(|f| f.name() == name).unwrap();
+        let spec = Spec { family, size: None, axis: None, tol: 0.01, gap: 0.5, min_cover: 0.3, keep: &keep };
+        // time a sample of seeds one by one, split by outcome
+        let t = std::time::Instant::now();
+        let (mut flat, mut nofit, mut noext, mut ok) = (0, 0, 0, 0);
+        let sample: Vec<_> = all.iter().step_by((all.len() / 60).max(1)).collect();
+        for &&at in &sample {
+            match member(&cloud, at, &spec) {
+                Err(Why::Flat) => flat += 1,
+                Err(Why::NoFit) => nofit += 1,
+                Err(Why::NoExtent) => noext += 1,
+                Ok(_) => ok += 1,
+            }
+        }
+        println!("{} seeds sampled: flat {flat}, no fit {nofit}, no extent {noext}, fitted {ok}; {:.0} ms each", sample.len(), t.elapsed().as_secs_f32() * 1000.0 / sample.len() as f32);
+        let t = std::time::Instant::now();
+        let found = steel(&cloud, &spec, &[], &never, &|_, _| {});
+        println!("{} {name} found in {:.1} s", found.len(), t.elapsed().as_secs_f32());
+        for m in &found {
+            println!("  {} {:.2} m rms {:.1} mm seen {:.0} %  dir {:.2} {:.2} {:.2}", m.item.name, m.length, m.rms * 1000.0, m.covered * 100.0, m.axis[0], m.axis[1], m.axis[2]);
+        }
+    }
+}

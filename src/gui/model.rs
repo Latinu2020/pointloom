@@ -3,10 +3,11 @@
 
 use super::render::Solid;
 use super::theme::{bold, Palette};
-use crate::processing::catalog::{self, nearest_pipe, Family, Item, Section};
+use crate::processing::catalog::{self, Family, Section};
 use crate::processing::contour::Plane;
 use crate::processing::detect::Object;
 use crate::processing::fit::{self, Fitting, Member, Role};
+use crate::processing::place::{self, Spec, Why};
 use crate::processing::Cloud;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke};
 use egui_phosphor::regular as icon;
@@ -52,6 +53,25 @@ pub struct Modeller {
     editing: bool,
 }
 
+/// The settings of a batch run, copied so that it can go on another thread.
+pub struct Batch {
+    pub family: Family,
+    pub size: Option<usize>,
+    pub tol: f64,
+    pub gap: f64,
+    pub thick: f64,
+    pub bounds: Option<[[f32; 3]; 2]>,
+    pub existing: Vec<Member>,
+}
+
+impl Batch {
+    /// Points outside the section box are left out.
+    pub fn keep(&self) -> impl Fn(&[f32; 3]) -> bool + Sync + Send + 'static {
+        let bounds = self.bounds;
+        move |p| bounds.map_or(true, |[lo, hi]| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]))
+    }
+}
+
 /// The scan cut across an element, in a frame fixed when it was cut (so the element can move in it), and the view.
 struct Inset {
     element: usize,
@@ -80,14 +100,6 @@ const SLAB: [u8; 3] = [175, 150, 115];
 const FITTING: [u8; 3] = [40, 120, 200];
 const SECOND: [u8; 3] = [90, 225, 235];
 const PICKED: [u8; 3] = [250, 195, 50];
-
-/// The plane through `o` across the direction `n`, its v axis as close to up as it can be.
-fn across(o: [f64; 3], n: [f64; 3]) -> Plane {
-    let n = Vector3::from(n).normalize();
-    let up = if n.z.abs() < 0.9 { Vector3::z() } else { Vector3::y() };
-    let v = (up - n * up.dot(&n)).normalize();
-    Plane { origin: Vector3::from(o), u: v.cross(&n), v, n }
-}
 
 /// Triangles that fill a simple counter-clockwise polygon (ear clipping).
 fn fill(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
@@ -120,20 +132,7 @@ impl Modeller {
 
     /// The points within `half` of the plane and inside the section box, in the plane's axes.
     fn slice(&self, cloud: &Cloud, pl: &Plane, half: f64) -> Vec<[f32; 2]> {
-        use rayon::prelude::*;
-        let f = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
-        let (o, u, v, n) = (f(pl.origin), f(pl.u), f(pl.v), f(pl.n));
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        cloud
-            .near_plane(o, n, half as f32)
-            .into_par_iter()
-            .flat_map_iter(|c| c.iter())
-            .filter(|p| self.inside(&p.pos))
-            .filter_map(|p| {
-                let d = [p.pos[0] - o[0], p.pos[1] - o[1], p.pos[2] - o[2]];
-                ((dot(d, n) as f64).abs() <= half).then(|| [dot(d, u), dot(d, v)])
-            })
-            .collect()
+        place::slice(cloud, pl, half, &|p| self.inside(p))
     }
 
     /// The selected element's box with half a metre around it, for the section box.
@@ -153,85 +152,75 @@ impl Modeller {
     pub fn place(&mut self, cloud: &Cloud, at: [f32; 3]) {
         let at = at.map(|c| c as f64);
         let tol = self.tol_mm as f64 / 1000.0;
-        if self.family == Family::Slab {
-            return self.place_slab(cloud, at, tol);
-        }
-        let axis = match (self.dir, self.family) {
-            (Dir::X, _) => [1.0, 0.0, 0.0],
-            (Dir::Y, _) => [0.0, 1.0, 0.0],
-            (Dir::Z, _) | (Dir::Auto, Family::Wall) => [0.0, 0.0, 1.0],
-            (Dir::Auto, _) => {
-                let (lo, hi) = (at.map(|c| c as f32 - 0.61), at.map(|c| c as f32 + 0.61));
-                let near: Vec<[f64; 3]> = cloud.near_box(lo, hi).into_iter().flatten().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (0..3).all(|k| (p[k] - at[k]).abs() < 0.6)).collect();
-                match fit::axis_at(&near, at) {
-                    Some(a) => a,
-                    None => {
-                        self.said = tr!("Acolo e o suprafață plană: alege direcția elementului (X, Y sau Z) și dă din nou clic.", "That is a flat surface: choose the element's direction (X, Y or Z) and click again.").into();
-                        return;
-                    }
-                }
+        let bounds = self.bounds;
+        let keep = move |p: &[f32; 3]| bounds.map_or(true, |[lo, hi]| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]));
+        let m = if self.family == Family::Slab {
+            let thick = self.size.and_then(|i| Family::Slab.items().get(i).cloned()).map_or(0.2, |it| if let Section::Rect { h, .. } = it.sec { h } else { 0.2 });
+            place::slab(cloud, at, tol, thick, &keep).ok_or(Why::NoFit)
+        } else {
+            let axis = match self.dir {
+                Dir::X => Some([1.0, 0.0, 0.0]),
+                Dir::Y => Some([0.0, 1.0, 0.0]),
+                Dir::Z => Some([0.0, 0.0, 1.0]),
+                Dir::Auto => None,
+            };
+            place::member(cloud, at, &Spec { family: self.family, size: self.size, axis, tol, gap: self.gap_m as f64, min_cover: 0.0, keep: &keep })
+        };
+        match m {
+            Ok(m) => {
+                self.said = m.describe();
+                self.keep();
+                self.members.push(m);
+                self.selected = Some(self.members.len() - 1);
+                self.inset = None;
             }
-        };
-        let pl = across(at, axis);
-        let pts: Vec<[f64; 2]> = self.slice(cloud, &pl, 0.025).iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
-        let guess = [0.0, 0.0];
-        let items = self.family.items();
-        let fitted: Option<(Item, fit::Fit)> = match (self.family, self.size) {
-            (Family::Wall, _) => fit::wall(&pts, guess, tol),
-            (_, Some(i)) => items.get(i).and_then(|it| fit::fit(&it.sec, &pts, guess, tol).map(|f| (it.clone(), f))),
-            (Family::Pipe, None) => fit::circle(&pts, guess, 1.0, tol).and_then(|(c, r)| {
-                let it = nearest_pipe(2.0 * r).unwrap_or(Item { name: format!("D{:.0}", 2000.0 * r), sec: Section::Circle { d: 2.0 * r } });
-                fit::fit(&it.sec, &pts, c, tol).map(|f| (it, f))
-            }),
-            (f, None) => fit::fit_best(f, &pts, guess, tol),
-        };
-        let Some((item, f)) = fitted else {
-            self.said = tr!("Profilul nu se potrivește pe punctele de acolo. Încearcă altă mărime, altă direcție sau o toleranță mai mare.", "The section does not fit the points there. Try another size, another direction or a larger tolerance.").into();
-            return;
-        };
-        let Some((t0, t1)) = fit::extent(cloud, &pl, &item.sec, f.centre, f.angle, tol, self.gap_m as f64, &|p| self.inside(p)) else {
-            self.said = tr!("Profilul nu se continuă de-a lungul norului.", "The section does not continue along the scan.").into();
-            return;
-        };
-        let role = match self.family {
-            Family::Pipe => Role::Pipe,
-            Family::Wall => Role::Wall,
-            _ if axis[2].abs() > 0.9 => Role::Column,
-            _ => Role::Beam,
-        };
-        let m = fit::member(role, item, &f, &pl, t0, t1);
-        self.said = m.describe();
-        self.keep();
-        self.members.push(m);
-        self.selected = Some(self.members.len() - 1);
-        self.inset = None;
+            Err(why) => {
+                self.said = match (why, self.family) {
+                    (Why::Flat, _) => tr!("Acolo e o suprafață plană: alege direcția elementului (X, Y sau Z) și dă din nou clic.", "That is a flat surface: choose the element's direction (X, Y or Z) and click again.").into(),
+                    (Why::NoFit, Family::Slab) => tr!("Nu găsesc o suprafață orizontală acolo. Dă clic pe pardoseală sau pe fața de sus a plăcii.", "No level surface there. Click on the floor or the top of the slab.").into(),
+                    (Why::NoFit, _) => tr!("Profilul nu se potrivește pe punctele de acolo. Încearcă altă mărime, altă direcție sau o toleranță mai mare.", "The section does not fit the points there. Try another size, another direction or a larger tolerance.").into(),
+                    (Why::NoExtent, _) => tr!("Profilul nu se continuă de-a lungul norului.", "The section does not continue along the scan.").into(),
+                };
+            }
+        }
     }
 
-    /// A floor slab under the click: its top on the scanned floor, its outline where the floor has points.
-    fn place_slab(&mut self, cloud: &Cloud, at: [f64; 3], tol: f64) {
-        let near: Vec<[f64; 3]> = cloud.near_box([f32::MIN, f32::MIN, at[2] as f32 - 0.11], [f32::MAX, f32::MAX, at[2] as f32 + 0.11]).into_iter().flatten().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (p[2] - at[2]).abs() < 0.1).collect();
-        let Some((c, dir, len, wid, share)) = fit::slab(&near, at, tol) else {
-            self.said = tr!("Nu găsesc o suprafață orizontală acolo. Dă clic pe pardoseală sau pe fața de sus a plăcii.", "No level surface there. Click on the floor or the top of the slab.").into();
-            return;
-        };
+    pub fn choose(&mut self, f: Family) {
+        self.family = f;
+        self.size = None;
+    }
+
+    pub fn family(&self) -> Family {
+        self.family
+    }
+
+    pub fn said(&self) -> &str {
+        &self.said
+    }
+
+    /// What a batch run needs from the panel: the chosen family and size, the tolerances, the section box, the
+    /// thickness for slabs, and the elements already modelled.
+    pub fn batch(&self) -> Batch {
         let thick = self.size.and_then(|i| Family::Slab.items().get(i).cloned()).map_or(0.2, |it| if let Section::Rect { h, .. } = it.sec { h } else { 0.2 });
-        // how far the floor points stray from the level found
-        let on: Vec<f64> = near.iter().filter(|p| (p[2] - c[2]).abs() < 2.0 * tol + 0.01).map(|p| p[2] - c[2]).collect();
-        let rms = (on.iter().map(|d| d * d).sum::<f64>() / on.len().max(1) as f64).sqrt();
-        let m = Member {
-            role: Role::Slab,
-            item: Item { name: format!("{} {:.0} cm", tr!("Placă", "Slab"), thick * 100.0), sec: Section::Rect { w: wid, h: thick } },
-            start: [c[0] - dir[0] * len / 2.0, c[1] - dir[1] * len / 2.0, c[2] - thick / 2.0],
-            axis: dir,
-            xdir: [-dir[1], dir[0], 0.0],
-            length: len,
-            rms,
-            covered: share,
-        };
-        self.said = m.describe();
+        Batch { family: self.family, size: self.size, tol: self.tol_mm as f64 / 1000.0, gap: self.gap_m as f64, thick, bounds: self.bounds, existing: self.members.clone() }
+    }
+
+    /// Adds elements made in a batch, leaving out those already modelled; one undo step.
+    pub fn adopt_members(&mut self, new: Vec<Member>) {
+        let mut fresh: Vec<Member> = Vec::new();
+        for m in new {
+            if !self.members.iter().chain(&fresh).any(|e| e.role == m.role && fit::same_run(&m, e)) {
+                fresh.push(m);
+            }
+        }
+        if fresh.is_empty() {
+            self.said = tr!("Nimic nou găsit.", "Nothing new found.").into();
+            return;
+        }
         self.keep();
-        self.members.push(m);
-        self.selected = Some(self.members.len() - 1);
+        self.said = tr!(format!("{} elemente adăugate. Verifică-le și corectează.", fresh.len()), format!("{} elements added. Check them and correct.", fresh.len())).into();
+        self.members.extend(fresh);
+        self.selected = None;
         self.inset = None;
     }
 
