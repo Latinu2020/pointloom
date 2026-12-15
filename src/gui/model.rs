@@ -4,7 +4,7 @@
 use super::render::Solid;
 use super::theme::{bold, Palette};
 use crate::processing::catalog::{self, nearest_pipe, Family, Item, Section};
-use crate::processing::contour::{slice, Plane};
+use crate::processing::contour::Plane;
 use crate::processing::fit::{self, Member, Role};
 use crate::processing::Cloud;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke};
@@ -37,6 +37,8 @@ pub struct Modeller {
     undo: Vec<Vec<Member>>,
     /// the end arrows, drawn over the 3D view once it is painted
     arrows: Vec<Shape>,
+    /// the section box: points outside it are left out of every fit
+    pub bounds: Option<[[f32; 3]; 2]>,
 }
 
 /// The scan cut across an element, in a frame fixed when it was cut (so the element can move in it), and the view.
@@ -56,7 +58,7 @@ impl Default for Modeller {
     fn default() -> Self {
         // the catalogue files imported before
         catalog::load_saved();
-        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new() }
+        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None }
     }
 }
 
@@ -99,6 +101,35 @@ fn fill(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
 }
 
 impl Modeller {
+    fn inside(&self, p: &[f32; 3]) -> bool {
+        self.bounds.map_or(true, |[lo, hi]| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]))
+    }
+
+    /// The points within `half` of the plane and inside the section box, in the plane's axes.
+    fn slice(&self, cloud: &Cloud, pl: &Plane, half: f64) -> Vec<[f32; 2]> {
+        use rayon::prelude::*;
+        let f = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
+        let (o, u, v, n) = (f(pl.origin), f(pl.u), f(pl.v), f(pl.n));
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        cloud
+            .points
+            .par_iter()
+            .filter(|p| self.inside(&p.pos))
+            .filter_map(|p| {
+                let d = [p.pos[0] - o[0], p.pos[1] - o[1], p.pos[2] - o[2]];
+                ((dot(d, n) as f64).abs() <= half).then(|| [dot(d, u), dot(d, v)])
+            })
+            .collect()
+    }
+
+    /// The selected element's box with half a metre around it, for the section box.
+    pub fn selected_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let m = self.members.get(self.selected?)?;
+        let end = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
+        let r = m.item.sec.diag() / 2.0 + 0.5;
+        Some(([0, 1, 2].map(|k| (m.start[k].min(end[k]) - r) as f32), [0, 1, 2].map(|k| (m.start[k].max(end[k]) + r) as f32)))
+    }
+
     /// A new scan: what was modelled on the old one does not belong to it.
     pub fn clear(&mut self) {
         *self = Modeller { family: self.family, size: self.size, dir: self.dir, tol_mm: self.tol_mm, gap_m: self.gap_m, ..Default::default() };
@@ -116,7 +147,7 @@ impl Modeller {
             (Dir::Y, _) => [0.0, 1.0, 0.0],
             (Dir::Z, _) | (Dir::Auto, Family::Wall) => [0.0, 0.0, 1.0],
             (Dir::Auto, _) => {
-                let near: Vec<[f64; 3]> = cloud.points.iter().map(|p| p.pos.map(|c| c as f64)).filter(|p| (0..3).all(|k| (p[k] - at[k]).abs() < 0.6)).collect();
+                let near: Vec<[f64; 3]> = cloud.points.iter().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (0..3).all(|k| (p[k] - at[k]).abs() < 0.6)).collect();
                 match fit::axis_at(&near, at) {
                     Some(a) => a,
                     None => {
@@ -127,7 +158,7 @@ impl Modeller {
             }
         };
         let pl = across(at, axis);
-        let pts: Vec<[f64; 2]> = slice(cloud, &pl, 0.025).iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+        let pts: Vec<[f64; 2]> = self.slice(cloud, &pl, 0.025).iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
         let guess = [0.0, 0.0];
         let items = self.family.items();
         let fitted: Option<(Item, fit::Fit)> = match (self.family, self.size) {
@@ -143,7 +174,7 @@ impl Modeller {
             self.said = tr!("Profilul nu se potrivește pe punctele de acolo. Încearcă altă mărime, altă direcție sau o toleranță mai mare.", "The section does not fit the points there. Try another size, another direction or a larger tolerance.").into();
             return;
         };
-        let Some((t0, t1)) = fit::extent(cloud, &pl, &item.sec, f.centre, f.angle, tol, self.gap_m as f64) else {
+        let Some((t0, t1)) = fit::extent(cloud, &pl, &item.sec, f.centre, f.angle, tol, self.gap_m as f64, &|p| self.inside(p)) else {
             self.said = tr!("Profilul nu se continuă de-a lungul norului.", "The section does not continue along the scan.").into();
             return;
         };
@@ -163,7 +194,7 @@ impl Modeller {
 
     /// A floor slab under the click: its top on the scanned floor, its outline where the floor has points.
     fn place_slab(&mut self, cloud: &Cloud, at: [f64; 3], tol: f64) {
-        let near: Vec<[f64; 3]> = cloud.points.iter().map(|p| p.pos.map(|c| c as f64)).filter(|p| (p[2] - at[2]).abs() < 0.1).collect();
+        let near: Vec<[f64; 3]> = cloud.points.iter().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (p[2] - at[2]).abs() < 0.1).collect();
         let Some((c, dir, len, wid, share)) = fit::slab(&near, at, tol) else {
             self.said = tr!("Nu găsesc o suprafață orizontală acolo. Dă clic pe pardoseală sau pe fața de sus a plăcii.", "No level surface there. Click on the floor or the top of the slab.").into();
             return;
@@ -665,7 +696,7 @@ impl Modeller {
             let mid = Vector3::from(m.start) + a * (m.length / 2.0);
             let pl = Plane { origin: mid, u: x, v: a.cross(&x), n: a };
             let reach = (1.5 * m.item.sec.diag() + 0.6).min(4.0) as f32;
-            let pts = slice(cloud, &pl, 0.025).into_iter().filter(|q| q[0].abs() < reach && q[1].abs() < reach).collect();
+            let pts = self.slice(cloud, &pl, 0.025).into_iter().filter(|q| q[0].abs() < reach && q[1].abs() < reach).collect();
             let big = self.inset.as_ref().is_some_and(|f| f.big);
             self.inset = Some(Inset { element: i, origin: mid, u: x, v: a.cross(&x), pts, look: [0.0, 0.0], zoom: 1.0, big });
         }

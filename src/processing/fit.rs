@@ -409,12 +409,13 @@ pub fn circle(pts: &[P2], guess: P2, reach: f64, tol: f64) -> Option<(P2, f64)> 
 
 /// How far the element whose section sits at `centre`/`angle` in the cut `pl` runs along the cut's normal: from the
 /// cut, both ways, while the scan keeps having points on the outline with gaps no longer than `gap`.
-pub fn extent(cloud: &Cloud, pl: &Plane, sec: &Section, centre: P2, angle: f64, tol: f64, gap: f64) -> Option<(f64, f64)> {
+/// `keep` leaves out points (outside a section box).
+pub fn extent(cloud: &Cloud, pl: &Plane, sec: &Section, centre: P2, angle: f64, tol: f64, gap: f64, keep: &dyn Fn(&[f32; 3]) -> bool) -> Option<(f64, f64)> {
     let step = 0.05;
     let reach = 0.6 * sec.diag() + tol;
     let (o, u, v, n) = ([pl.origin.x, pl.origin.y, pl.origin.z], [pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z], [pl.n.x, pl.n.y, pl.n.z]);
     let mut hits: std::collections::HashMap<i64, u32> = Default::default();
-    for p in &cloud.points {
+    for p in cloud.points.iter().filter(|p| keep(&p.pos)) {
         let d = sub(p.pos.map(|c| c as f64), o);
         let q = [dot(d, u) - centre[0], dot(d, v) - centre[1]];
         if q[0].abs() > reach || q[1].abs() > reach {
@@ -614,9 +615,9 @@ mod tests {
         // the cut is the plane y = 0: u runs along x, v along z
         let pl = Plane { origin: nalgebra::Vector3::zeros(), u: nalgebra::Vector3::x(), v: nalgebra::Vector3::z(), n: nalgebra::Vector3::y() };
         let sec = Section::Circle { d: 0.2 };
-        let (t0, t1) = extent(&cloud, &pl, &sec, [0.0, 0.0], 0.0, 0.01, 0.5).unwrap();
+        let (t0, t1) = extent(&cloud, &pl, &sec, [0.0, 0.0], 0.0, 0.01, 0.5, &|_| true).unwrap();
         assert!((t0 + 2.0).abs() < 0.06 && (t1 - 3.0).abs() < 0.06, "{t0} {t1}");
-        let (t0, t1) = extent(&cloud, &pl, &sec, [0.0, 0.0], 0.0, 0.01, 0.2).unwrap();
+        let (t0, t1) = extent(&cloud, &pl, &sec, [0.0, 0.0], 0.0, 0.01, 0.2, &|_| true).unwrap();
         assert!((t0 + 2.0).abs() < 0.06 && (t1 - 0.5).abs() < 0.06, "{t0} {t1}");
     }
 
@@ -752,7 +753,7 @@ mod on_a_real_scan {
             let Some((c, rr)) = circle(&pts, at, 1.0, tol) else { println!("D{:.0}: no circle at the click", r * 2000.0); continue };
             let it = nearest_pipe(2.0 * rr).unwrap_or(Item { name: format!("D{:.0}", 2000.0 * rr), sec: Section::Circle { d: 2.0 * rr } });
             let Some(f) = fit(&it.sec, &pts, c, tol) else { continue };
-            let ext = extent(&cloud, &pl, &it.sec, f.centre, f.angle, tol, 0.5);
+            let ext = extent(&cloud, &pl, &it.sec, f.centre, f.angle, tol, 0.5, &|_| true);
             println!(
                 "detected D{:.0} len {:.2}  ->  {} (circle D{:.0})  rms {:.1} mm  covered {:.0} %  extent {:?}",
                 r * 2000.0,

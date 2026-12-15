@@ -44,6 +44,7 @@ pub struct App {
     /// the Modelling tab: catalogue elements placed in the 3D view
     modelling: bool,
     model: super::model::Modeller,
+    sbox: super::sbox::SectionBox,
     /// what the renderer holds of the modelled elements
     solids: Vec<super::render::Solid>,
     /// the contour window instead of the 3D view
@@ -87,6 +88,7 @@ impl App {
                 point_size: 2.0,
                 share: 1.0,
                 cut: [f32::MIN, f32::MAX],
+                clip: [[f32::MIN; 3], [f32::MAX; 3]],
                 gain: 1.0,
                 heights: [0.0, 1.0],
                 relief: 1.0,
@@ -97,6 +99,7 @@ impl App {
             plan: PlanView::default(),
             modelling: false,
             model: Default::default(),
+            sbox: Default::default(),
             solids: Vec::new(),
             contours: false,
             detection: None,
@@ -164,12 +167,16 @@ impl App {
                 (self.want_found, self.shown_found) = (false, false);
                 self.renderer.lock().unwrap().set_cloud(c.clone());
                 self.model.clear();
+                self.sbox.set(false, [0.0; 3], [0.0; 3]);
                 // tests: POINTLOOM_PICK=x,y,z places the chosen element at that point of the scan
                 if let (true, Ok(at)) = (self.shot.is_some(), std::env::var("POINTLOOM_PICK")) {
                     let v: Vec<f32> = at.split(',').filter_map(|s| s.parse().ok()).collect();
                     if v.len() == 3 {
                         let local = [0, 1, 2].map(|k| (v[k] as f64 - c.origin[k]) as f32);
                         self.model.place(&c, local);
+                        if let (true, Some((lo, hi))) = (std::env::var_os("POINTLOOM_BOX").is_some(), self.model.selected_bounds()) {
+                            self.sbox.set(true, lo, hi);
+                        }
                         (self.modelling, self.contours) = (true, false);
                     }
                 }
@@ -650,7 +657,9 @@ impl App {
                 let q = mvp * nalgebra::Vector4::new(p[0] as f32, p[1] as f32, p[2] as f32, 1.0);
                 (q.w > 0.0).then(|| egui::pos2(rect.left() + (q.x / q.w + 1.0) * 0.5 * rect.width(), rect.top() + (1.0 - q.y / q.w) * 0.5 * rect.height()))
             };
-            let held = self.modelling && self.model.ui_handles(ui, &r, &proj);
+            let held = self.sbox.ui(ui, &r, &proj) || (self.modelling && self.model.ui_handles(ui, &r, &proj));
+            self.scene.clip = self.sbox.clip();
+            self.model.bounds = self.sbox.on.then_some([self.sbox.lo, self.sbox.hi]);
             if self.modelling {
                 self.model.keys(ui.ctx());
             }
@@ -699,6 +708,7 @@ impl App {
                 })),
             });
             self.overlay(ui, rect, &p);
+            ui.painter_at(rect).extend(std::mem::take(&mut self.sbox.shapes));
             if self.modelling {
                 if let Some(c) = self.cloud.clone() {
                     self.model.ui_inset(ui, rect, &p, &c);
@@ -714,9 +724,10 @@ impl App {
         let s = &self.scene;
         let (m, _, _) = s.cam.matrix(rect.width() / rect.height().max(1.0), s.min, s.max);
         let n = (c.points.len() as f32 * s.share) as usize;
+        let clip = s.clip;
         c.points[..n]
             .par_iter()
-            .filter(|p| p.pos[2] >= s.cut[0] && p.pos[2] <= s.cut[1])
+            .filter(|p| p.pos[2] >= s.cut[0] && p.pos[2] <= s.cut[1] && (0..3).all(|k| p.pos[k] >= clip[0][k] && p.pos[k] <= clip[1][k]))
             .filter_map(|p| {
                 let q = m * nalgebra::Vector4::new(p.pos[0], p.pos[1], p.pos[2], 1.0);
                 if q.w <= 0.0 {
@@ -783,6 +794,13 @@ impl App {
         }
         if button(icon::PERSPECTIVE, tr!("Vedere în perspectivă", "Perspective view"), !cam.ortho, 0.0) {
             cam.ortho = !cam.ortho;
+        }
+        if button(icon::CUBE_TRANSPARENT, tr!("Section box: lucrezi doar în cutie (în jurul elementului selectat, dacă e unul)", "Section box: work only inside the box (around the selected element, if any)"), self.sbox.on, 0.0) {
+            let (lo, hi) = match self.model.selected_bounds().filter(|_| self.modelling) {
+                Some(b) => b,
+                None => (self.core[0], self.core[1]),
+            };
+            self.sbox.set(!self.sbox.on, lo, hi);
         }
 
         let paint = ui.painter();

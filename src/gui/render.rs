@@ -79,6 +79,8 @@ pub struct Scene {
     pub share: f32,
     /// only between these heights
     pub cut: [f32; 2],
+    /// the section box: only what lies inside is drawn
+    pub clip: [[f32; 3]; 2],
     pub gain: f32,
     /// heights of the two ends of the colour scale
     pub heights: [f32; 2],
@@ -93,7 +95,7 @@ layout(location=1) in vec3 normal;
 layout(location=2) in vec4 rgbi;
 layout(location=3) in float cls;
 uniform mat4 mvp; uniform float size; uniform int mode; uniform vec2 heights; uniform float gain;
-out vec3 vn; out vec3 col; out float z;
+out vec3 vn; out vec3 col; out float z; out vec3 wp;
 vec3 ramp(float t){ // the Turbo colour map
   t=clamp(t,0.,1.); vec4 v=vec4(1.,t,t*t,t*t*t); vec2 w=v.zw*v.z;
   return clamp(vec3(
@@ -108,7 +110,7 @@ vec3 klass(int c){
   return vec3(.66,.68,.70);
 }
 void main(){
-  gl_Position=mvp*vec4(pos,1.); gl_PointSize=size; vn=normal; z=pos.z;
+  gl_Position=mvp*vec4(pos,1.); gl_PointSize=size; vn=normal; z=pos.z; wp=pos;
   if(mode==0) col=min(rgbi.rgb*gain,1.);
   else if(mode==1) col=ramp(.06+.88*(pos.z-heights.x)/max(heights.y-heights.x,1e-3));
   else if(mode==2) col=vec3(.12+.88*rgbi.a);
@@ -116,11 +118,11 @@ void main(){
   else col=vec3(.80,.78,.74);
 }";
 const SCENE_FS: &str = r"#version 330 core
-in vec3 vn; in vec3 col; in float z; out vec4 color;
-uniform int kind; uniform vec3 eye; uniform vec2 cut; uniform vec4 flatcol;
+in vec3 vn; in vec3 col; in float z; in vec3 wp; out vec4 color;
+uniform int kind; uniform vec3 eye; uniform vec2 cut; uniform vec4 flatcol; uniform vec3 bmin; uniform vec3 bmax;
 void main(){
   if(kind==3){ color=flatcol; return; }
-  if(z<cut.x||z>cut.y) discard;
+  if(z<cut.x||z>cut.y||any(lessThan(wp,bmin))||any(greaterThan(wp,bmax))) discard;
   if(kind==0){ vec2 d=gl_PointCoord*2.-1.; if(dot(d,d)>1.) discard; color=vec4(col,1.); return; }
   if(kind==2){ color=flatcol; return; }
   vec3 n=normalize(vn); if(dot(n,eye)<0.) n=-n;
@@ -272,6 +274,8 @@ impl Renderer {
             gl.uniform_2_f32(u("heights").as_ref(), s.heights[0], s.heights[1]);
             gl.uniform_1_f32(u("gain").as_ref(), s.gain);
             gl.uniform_2_f32(u("cut").as_ref(), s.cut[0], s.cut[1]);
+            gl.uniform_3_f32_slice(u("bmin").as_ref(), &s.clip[0]);
+            gl.uniform_3_f32_slice(u("bmax").as_ref(), &s.clip[1]);
             gl.uniform_3_f32(u("eye").as_ref(), eye.x, eye.y, eye.z);
             gl.uniform_1_i32(u("mode").as_ref(), s.color as i32);
             let kind = u("kind");
