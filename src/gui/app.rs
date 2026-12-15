@@ -309,9 +309,10 @@ impl App {
         }
     }
 
+    /// The IFC model: from the Modelling tab only the elements placed there, elsewhere the detected objects too.
     fn save_ifc(&mut self) {
         let Some(origin) = self.cloud.as_ref().map(|c| c.origin) else { return };
-        let objects: Vec<_> = self.detection.iter().flat_map(|d| d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned()).collect();
+        let objects: Vec<_> = self.detection.iter().filter(|_| !self.modelling).flat_map(|d| d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned()).collect();
         let members = self.model.members.clone();
         let name = self.files.first().and_then(|f| f.file_stem()).map_or("model".into(), |s| s.to_string_lossy().into_owned());
         if let Some(p) = rfd::FileDialog::new().add_filter("IFC", &["ifc"]).set_file_name(format!("{name}.ifc")).save_file() {

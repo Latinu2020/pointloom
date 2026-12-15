@@ -30,13 +30,26 @@ pub struct Modeller {
     selected: Option<usize>,
     said: String,
     /// the scan cut across the selected element at its middle, in its section's axes
-    inset: Option<(usize, Vec<[f32; 2]>)>,
+    inset: Option<Inset>,
     /// the end being dragged in the 3D view: 0 start, 1 far end
     grab: Option<usize>,
     /// the elements before each change, for Ctrl+Z
     undo: Vec<Vec<Member>>,
     /// the end arrows, drawn over the 3D view once it is painted
     arrows: Vec<Shape>,
+}
+
+/// The scan cut across an element, in a frame fixed when it was cut (so the element can move in it), and the view.
+struct Inset {
+    element: usize,
+    origin: Vector3<f64>,
+    u: Vector3<f64>,
+    v: Vector3<f64>,
+    pts: Vec<[f32; 2]>,
+    /// middle of the view in the frame, metres; zoom over the fit-to-element scale
+    look: [f64; 2],
+    zoom: f32,
+    big: bool,
 }
 
 impl Default for Modeller {
@@ -604,46 +617,209 @@ impl Modeller {
         }
     }
 
-    /// The section of the scan at the selected element, drawn in a box in the corner of the 3D view.
+    /// Moves the element across its axis by `d` (metres in the frame), and turns it about its own centre line by `turn`.
+    fn shift(&mut self, i: usize, d: [f64; 2], turn: f64) {
+        let Some(f) = &self.inset else { return };
+        let (u, v) = (f.u, f.v);
+        let m = &mut self.members[i];
+        let s = Vector3::from(m.start) + u * d[0] + v * d[1];
+        let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
+        let x = x * turn.cos() + a.cross(&x) * turn.sin();
+        m.start = [s.x, s.y, s.z];
+        m.xdir = [x.x, x.y, x.z];
+    }
+
+    /// Where the element's centre and section x axis lie in the inset frame.
+    fn pose(&self, i: usize) -> Option<([f64; 2], f64)> {
+        let f = self.inset.as_ref()?;
+        let m = &self.members[i];
+        let d = Vector3::from(m.start) - f.origin;
+        let x = Vector3::from(m.xdir);
+        Some(([d.dot(&f.u), d.dot(&f.v)], x.dot(&f.v).atan2(x.dot(&f.u))))
+    }
+
+    /// Lines the selected element up on the points of the inset from where it is now.
+    fn snap(&mut self, i: usize) {
+        let (Some((c, a)), Some(f)) = (self.pose(i), &self.inset) else { return };
+        let pts: Vec<[f64; 2]> = f.pts.iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+        let m = &self.members[i];
+        match fit::refine(&m.item.sec, &pts, c, a, self.tol_mm as f64 / 1000.0) {
+            Some(r) => {
+                self.shift(i, [r.centre[0] - c[0], r.centre[1] - c[1]], r.angle - a);
+                let m = &mut self.members[i];
+                (m.rms, m.covered) = (r.rms, r.covered);
+                self.said = m.describe();
+            }
+            None => self.said = tr!("Prea puține puncte lângă profil ca să-l aliniez.", "Too few points near the section to line it up.").into(),
+        }
+    }
+
+    /// The section of the scan at the selected element, in a box in the corner of the 3D view, where the element can
+    /// be moved, turned, resized and lined up: drag moves it, Shift+drag turns it, right-drag pans, the wheel zooms.
     pub fn ui_inset(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette, cloud: &Cloud) {
         ui.painter_at(view).extend(std::mem::take(&mut self.arrows));
         let Some(i) = self.selected.filter(|&i| i < self.members.len()) else { return };
-        let m = &self.members[i];
-        if self.inset.as_ref().map(|s| s.0) != Some(i) {
+        if self.inset.as_ref().map(|s| s.element) != Some(i) {
+            let m = &self.members[i];
             let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
             let mid = Vector3::from(m.start) + a * (m.length / 2.0);
             let pl = Plane { origin: mid, u: x, v: a.cross(&x), n: a };
-            let reach = (0.8 * m.item.sec.diag() + 0.15) as f32;
+            let reach = (1.5 * m.item.sec.diag() + 0.6).min(4.0) as f32;
             let pts = slice(cloud, &pl, 0.025).into_iter().filter(|q| q[0].abs() < reach && q[1].abs() < reach).collect();
-            self.inset = Some((i, pts));
+            let big = self.inset.as_ref().is_some_and(|f| f.big);
+            self.inset = Some(Inset { element: i, origin: mid, u: x, v: a.cross(&x), pts, look: [0.0, 0.0], zoom: 1.0, big });
         }
-        let pts = &self.inset.as_ref().unwrap().1;
-        let side = 280.0;
-        let frame = Rect::from_min_size(pos2(view.right() - 60.0 - side, view.top() + 14.0), vec2(side, side + 52.0));
+        let Some((centre, _)) = self.pose(i) else { return };
+        let f = self.inset.as_ref().unwrap();
+        let side = if f.big { (view.height() - 120.0).min(640.0) } else { 340.0 };
+        let frame = Rect::from_min_size(pos2(view.right() - 60.0 - side, view.top() + 14.0), vec2(side, side + 92.0));
+        let area = Rect::from_min_size(frame.left_top() + vec2(8.0, 48.0), vec2(side - 16.0, side - 4.0));
+        let k = area.width() / (1.6 * self.members[i].item.sec.diag().max(0.05)) as f32 * f.zoom;
+        let look = f.look;
+        let to = |q: [f64; 2]| area.center() + vec2((q[0] - look[0]) as f32 * k, -((q[1] - look[1]) as f32) * k);
+
+        // the box and its input, on top of the 3D view so the view does not turn or zoom under it
+        let id = ui.id().with("inset");
+        let r = ui.interact(area, id, Sense::click_and_drag());
+        ui.interact(frame, id.with("frame"), Sense::click());
+        let shift = ui.input(|i| i.modifiers.shift);
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            self.keep();
+        }
+        if r.dragged_by(egui::PointerButton::Primary) {
+            let d = r.drag_delta();
+            if shift {
+                // turn about the centre by the angle the pointer sweeps around it
+                if let Some(h) = r.hover_pos() {
+                    let c = to(centre);
+                    let (a0, a1) = ((h - d - c).angle(), (h - c).angle());
+                    self.shift(i, [0.0, 0.0], -(a1 - a0) as f64);
+                }
+            } else {
+                self.shift(i, [(d.x / k) as f64, -(d.y / k) as f64], 0.0);
+            }
+        }
+        if r.drag_stopped_by(egui::PointerButton::Primary) {
+            self.said = self.members[i].describe();
+        }
+        let f = self.inset.as_mut().unwrap();
+        if r.dragged_by(egui::PointerButton::Secondary) || r.dragged_by(egui::PointerButton::Middle) {
+            let d = r.drag_delta();
+            f.look = [f.look[0] - (d.x / k) as f64, f.look[1] + (d.y / k) as f64];
+        }
+        if r.hovered() {
+            let z = ui.input(|i| i.smooth_scroll_delta.y);
+            if z != 0.0 {
+                // zoom about the pointer
+                if let Some(h) = r.hover_pos() {
+                    let before = [look[0] + ((h.x - area.center().x) / k) as f64, look[1] - ((h.y - area.center().y) / k) as f64];
+                    f.zoom = (f.zoom * (z * 0.003).exp()).clamp(0.2, 40.0);
+                    let k1 = area.width() / (1.6 * self.members[i].item.sec.diag().max(0.05)) as f32 * f.zoom;
+                    f.look = [before[0] - ((h.x - area.center().x) / k1) as f64, before[1] + ((h.y - area.center().y) / k1) as f64];
+                }
+            }
+        }
+        if r.double_clicked() {
+            (f.look, f.zoom) = ([0.0, 0.0], 1.0);
+        }
+
+        // drawing
+        let (centre, angle) = self.pose(i).unwrap();
+        let f = self.inset.as_ref().unwrap();
+        let (look, k) = (f.look, area.width() / (1.6 * self.members[i].item.sec.diag().max(0.05)) as f32 * f.zoom);
+        let to = |q: [f64; 2]| area.center() + vec2((q[0] - look[0]) as f32 * k, -((q[1] - look[1]) as f32) * k);
+        let m = &self.members[i];
         let paint = ui.painter_at(frame);
-        paint.rect(frame, 8.0, p.panel.gamma_multiply(0.94), Stroke::new(1.0_f32, p.line));
+        paint.rect(frame, 8.0, p.panel.gamma_multiply(0.96), Stroke::new(1.0_f32, p.line));
         paint.text(frame.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, tr!(format!("Secțiune · {}", m.item.name), format!("Section · {}", m.item.name)), bold(13.5), p.text);
-        paint.text(frame.left_top() + vec2(12.0, 30.0), Align2::LEFT_TOP, tr!(format!("la mijlocul elementului  ·  ±{:.1} mm", m.rms * 1000.0), format!("at the middle of the element  ·  ±{:.1} mm", m.rms * 1000.0)), FontId::proportional(11.5), p.dim);
-        let area = Rect::from_min_size(frame.left_top() + vec2(10.0, 50.0), vec2(side - 20.0, side - 8.0));
-        let k = area.width() / (1.5 * m.item.sec.diag().max(0.05)) as f32;
-        let c = area.center();
-        let to = |q: [f64; 2]| c + vec2(q[0] as f32 * k, -(q[1] as f32) * k);
-        for q in pts {
-            paint.circle_filled(to([q[0] as f64, q[1] as f64]), 1.2, Color32::from_rgb(120, 205, 170));
+        paint.text(frame.left_top() + vec2(12.0, 29.0), Align2::LEFT_TOP, format!("±{:.1} mm  ·  {:.0} %", m.rms * 1000.0, m.covered * 100.0), FontId::proportional(11.5), p.dim);
+        let clip = ui.painter_at(area);
+        clip.rect_filled(area, 4.0, Color32::from_black_alpha(70));
+        let dot = (1.0 + 0.25 * f.zoom.sqrt()).min(2.5);
+        for q in &f.pts {
+            clip.circle_filled(to([q[0] as f64, q[1] as f64]), dot, Color32::from_rgb(120, 205, 170));
         }
-        let mut line: Vec<Pos2> = m.item.sec.outline().iter().map(|&q| to(q)).collect();
+        let (sn, cs) = angle.sin_cos();
+        let mut line: Vec<Pos2> = m.item.sec.outline().iter().map(|q| to([centre[0] + cs * q[0] - sn * q[1], centre[1] + sn * q[0] + cs * q[1]])).collect();
         line.push(line[0]);
-        paint.add(Shape::line(line, Stroke::new(2.0_f32, Color32::from_rgb(PICKED[0], PICKED[1], PICKED[2]))));
-        let cross = Stroke::new(1.0_f32, p.dim);
-        paint.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], cross);
-        paint.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], cross);
-        // scale bar
-        let len = super::render::nice(60.0 / k);
-        let (x0, y) = (area.left() + 6.0, area.bottom() - 8.0);
-        let st = Stroke::new(1.5_f32, p.text);
-        paint.line_segment([pos2(x0, y), pos2(x0 + len * k, y)], st);
-        let txt = if len >= 1.0 { format!("{len:.0} m") } else { format!("{:.0} cm", len * 100.0) };
-        paint.text(pos2(x0 + len * k / 2.0, y - 4.0), Align2::CENTER_BOTTOM, txt, FontId::proportional(11.0), p.text);
+        let held = r.dragged_by(egui::PointerButton::Primary);
+        let col = if held { Color32::from_rgb(255, 225, 120) } else { Color32::from_rgb(PICKED[0], PICKED[1], PICKED[2]) };
+        clip.add(Shape::line(line, Stroke::new(2.0_f32, col)));
+        let c = to(centre);
+        clip.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], Stroke::new(1.0_f32, col));
+        clip.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], Stroke::new(1.0_f32, col));
+        let len = super::render::nice(70.0 / k);
+        let (x0, y) = (area.left() + 8.0, area.bottom() - 8.0);
+        clip.line_segment([pos2(x0, y), pos2(x0 + len * k, y)], Stroke::new(1.5_f32, p.text));
+        let txt = if len >= 1.0 { format!("{len:.0} m") } else if len >= 0.01 { format!("{:.0} cm", len * 100.0) } else { format!("{:.0} mm", len * 1000.0) };
+        clip.text(pos2(x0 + len * k / 2.0, y - 4.0), Align2::CENTER_BOTTOM, txt, FontId::proportional(11.0), p.text);
+        if r.hovered() && !held {
+            clip.text(area.right_top() + vec2(-6.0, 6.0), Align2::RIGHT_TOP, tr!("trage: mută · Shift: rotește · dreapta: pan · rotiță: zoom", "drag: move · Shift: turn · right: pan · wheel: zoom"), FontId::proportional(10.5), p.dim);
+        }
+
+        // the tools under the section
+        let bar = Rect::from_min_size(pos2(frame.left() + 8.0, area.bottom() + 8.0), vec2(side - 16.0, 30.0));
+        let mut act = None;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let tools = [
+                    (icon::MAGNET, tr!("Aliniază pe puncte", "Line up on the points"), 0),
+                    (icon::MINUS, tr!("Mărimea mai mică", "Smaller size"), 1),
+                    (icon::PLUS, tr!("Mărimea mai mare", "Larger size"), 2),
+                    (icon::ARROW_CLOCKWISE, tr!("Rotește 90°", "Turn 90°"), 3),
+                    (icon::FLIP_HORIZONTAL, tr!("Oglindește", "Mirror"), 4),
+                    (icon::CORNERS_OUT, tr!("Mărește / micșorează fereastra", "Larger / smaller box"), 5),
+                ];
+                for (glyph, tip, k) in tools {
+                    let b = if k == 0 { egui::Button::new(RichText::new(format!("{glyph} {}", tr!("Aliniază", "Snap"))).color(p.on_accent)).fill(p.accent) } else { egui::Button::new(RichText::new(glyph).size(15.0)) };
+                    if ui.add(b.min_size(vec2(30.0, 28.0))).on_hover_text(tip).clicked() {
+                        act = Some(k);
+                    }
+                }
+            });
+        });
+        match act {
+            Some(0) => {
+                self.keep();
+                self.snap(i);
+            }
+            Some(k @ (1 | 2)) => {
+                let m = &self.members[i];
+                let fam = Family::all().into_iter().find(|f| f.items().iter().any(|it| it.name == m.item.name));
+                if let Some(items) = fam.map(|f| f.items()) {
+                    let at = items.iter().position(|it| it.name == m.item.name).unwrap();
+                    let next = if k == 1 { at.checked_sub(1) } else { Some(at + 1).filter(|&n| n < items.len()) };
+                    if let Some(n) = next {
+                        self.keep();
+                        let mut it = items[n].clone();
+                        if let (Section::Rect { w, .. }, Section::Rect { h, .. }) = (self.members[i].item.sec, it.sec) {
+                            it.sec = Section::Rect { w, h };
+                        }
+                        self.members[i].item = it;
+                        self.said = self.members[i].describe();
+                    }
+                }
+            }
+            Some(3) => {
+                self.keep();
+                self.shift(i, [0.0, 0.0], -std::f64::consts::FRAC_PI_2);
+            }
+            Some(4) => {
+                // mirror: run the element the other way and turn its x axis over, the outline flips left to right
+                self.keep();
+                let m = &mut self.members[i];
+                m.start = [0, 1, 2].map(|j| m.start[j] + m.axis[j] * m.length);
+                m.axis = m.axis.map(|c| -c);
+                m.xdir = m.xdir.map(|c| -c);
+                // the inset frame looks down the old axis: keep it, the outline now shows mirrored in it
+            }
+            Some(5) => {
+                let f = self.inset.as_mut().unwrap();
+                f.big = !f.big;
+            }
+            _ => {}
+        }
     }
 }
 

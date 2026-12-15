@@ -322,6 +322,24 @@ pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64)> {
     Some(if len >= wid { (centre, [u[0], u[1], 0.0], len, wid, share) } else { (centre, [v[0], v[1], 0.0], wid, len, share) })
 }
 
+/// Settles a section placed by hand onto the points near it: within a few centimetres and degrees of where it is.
+pub fn refine(sec: &Section, pts: &[P2], centre: P2, angle: f64, tol: f64) -> Option<Fit> {
+    let near = window(pts, centre, 0.6 * sec.diag() + 3.0 * tol);
+    if near.len() < 8 {
+        return None;
+    }
+    let mut f = polish(sec, &near, evaluate(sec, &near, centre, angle, tol), tol);
+    // each pass reaches a few degrees further; stop when it no longer helps
+    for _ in 0..4 {
+        let g = polish(sec, &near, f.clone(), tol);
+        if g.loss >= f.loss - 1e-9 {
+            break;
+        }
+        f = g;
+    }
+    Some(f).filter(|f| f.points >= 8)
+}
+
 /// The size of a family that fits the points best: each size is fitted and scored by its loss and coverage.
 pub fn fit_best(family: Family, pts: &[P2], guess: P2, tol: f64) -> Option<(Item, Fit)> {
     // every size gets the cheap ICP; only the best one is polished
@@ -641,6 +659,17 @@ mod tests {
         assert!((c[2] - 1.0).abs() < 0.005);
         let mid = add(mul(u, 3.0), mul(v, 2.0));
         assert!((c[0] - mid[0]).hypot(c[1] - mid[1]) < 0.15, "{c:?}");
+    }
+
+    #[test]
+    fn a_section_dropped_near_its_points_snaps_onto_them() {
+        let mut rng = StdRng::seed_from_u64(8);
+        let hea = Family::Hea.items().into_iter().find(|i| i.name == "HEA 140").unwrap();
+        let (c, a) = ([0.5, 0.2], 0.0);
+        let pts = scan(&hea.sec, c, a, [1.0, 0.3], 0.002, &mut rng);
+        let f = refine(&hea.sec, &pts, [0.53, 0.175], 3f64.to_radians(), 0.008).unwrap();
+        assert!((f.centre[0] - c[0]).hypot(f.centre[1] - c[1]) < 0.003, "{f:?}");
+        assert!(f.angle.abs() < 0.6f64.to_radians(), "{f:?}");
     }
 
     #[test]
