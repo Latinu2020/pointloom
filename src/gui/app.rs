@@ -41,6 +41,11 @@ pub struct App {
     scene: Scene,
     cutting: bool,
     plan: PlanView,
+    /// the Modelling tab: catalogue elements placed in the 3D view
+    modelling: bool,
+    model: super::model::Modeller,
+    /// what the renderer holds of the modelled elements
+    solids: Vec<super::render::Solid>,
     /// the contour window instead of the 3D view
     contours: bool,
     detection: Option<Detection>,
@@ -90,6 +95,9 @@ impl App {
             },
             cutting: false,
             plan: PlanView::default(),
+            modelling: false,
+            model: Default::default(),
+            solids: Vec::new(),
             contours: false,
             detection: None,
             export_kinds: [true; Kind::ALL.len()],
@@ -155,6 +163,16 @@ impl App {
                 (self.scene.points, self.mesh, self.detection) = (true, None, None);
                 (self.want_found, self.shown_found) = (false, false);
                 self.renderer.lock().unwrap().set_cloud(c.clone());
+                self.model.clear();
+                // tests: POINTLOOM_PICK=x,y,z places the chosen element at that point of the scan
+                if let (true, Ok(at)) = (self.shot.is_some(), std::env::var("POINTLOOM_PICK")) {
+                    let v: Vec<f32> = at.split(',').filter_map(|s| s.parse().ok()).collect();
+                    if v.len() == 3 {
+                        let local = [0, 1, 2].map(|k| (v[k] as f64 - c.origin[k]) as f32);
+                        self.model.place(&c, local);
+                        (self.modelling, self.contours) = (true, false);
+                    }
+                }
                 self.cloud = Some(c);
                 self.scene.cam.fit(self.core[0], self.core[1]);
                 if self.shot.is_some() && std::env::var_os("POINTLOOM_MESH").is_some() {
@@ -164,7 +182,6 @@ impl App {
                 } else if let (true, Ok(spec)) = (self.shot.is_some(), std::env::var("POINTLOOM_CUT")) {
                     let c = self.cloud.clone().unwrap();
                     self.plan.preset(&c, &spec);
-                    self.plan.modelling = std::env::var_os("POINTLOOM_MODEL").is_some();
                     self.contours = true;
                     self.extract();
                 }
@@ -295,7 +312,7 @@ impl App {
     fn save_ifc(&mut self) {
         let Some(origin) = self.cloud.as_ref().map(|c| c.origin) else { return };
         let objects: Vec<_> = self.detection.iter().flat_map(|d| d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned()).collect();
-        let members = self.plan.members.clone();
+        let members = self.model.members.clone();
         let name = self.files.first().and_then(|f| f.file_stem()).map_or("model".into(), |s| s.to_string_lossy().into_owned());
         if let Some(p) = rfd::FileDialog::new().add_filter("IFC", &["ifc"]).set_file_name(format!("{name}.ifc")).save_file() {
             self.run(move |_, say| {
@@ -346,7 +363,7 @@ impl App {
                 if ui.button(tr!(format!("{}  Deschide scanare", icon::FOLDER_OPEN), format!("{}  Open scan", icon::FOLDER_OPEN))).on_hover_text("Ctrl+O").clicked() {
                     self.open();
                 }
-                ui.add_enabled_ui((self.mesh.is_some() || self.detection.is_some() || !self.plan.members.is_empty()) && self.job.is_none(), |ui| {
+                ui.add_enabled_ui((self.mesh.is_some() || self.detection.is_some() || !self.model.members.is_empty()) && self.job.is_none(), |ui| {
                     ui.menu_button(tr!(format!("{}  Exportă", icon::EXPORT), format!("{}  Export", icon::EXPORT)), |ui| {
                         for (ext, what) in [("obj", tr!("OBJ  ·  Blender, 3ds Max, ReCap", "OBJ  ·  Blender, 3ds Max, ReCap")), ("ply", "PLY  ·  MeshLab, CloudCompare"), ("stl", tr!("STL  ·  imprimare 3D, CAD", "STL  ·  3D printing, CAD"))] {
                             if ui.add_enabled(self.mesh.is_some(), egui::Button::new(what)).clicked() {
@@ -359,7 +376,7 @@ impl App {
                             ui.close_menu();
                             self.save_dxf();
                         }
-                        if ui.add_enabled(self.detection.is_some() || !self.plan.members.is_empty(), egui::Button::new(tr!("IFC  ·  model BIM (Revit, ArchiCAD)", "IFC  ·  BIM model (Revit, ArchiCAD)"))).clicked() {
+                        if ui.add_enabled(self.detection.is_some() || !self.model.members.is_empty(), egui::Button::new(tr!("IFC  ·  model BIM (Revit, ArchiCAD)", "IFC  ·  BIM model (Revit, ArchiCAD)"))).clicked() {
                             ui.close_menu();
                             self.save_ifc();
                         }
@@ -368,11 +385,11 @@ impl App {
                 ui.add_space(10.0);
                 // Model 3D, Contours, Modelling: the last two share the plan view
                 for (tab, name) in [(0, "Model 3D"), (1, tr!("Contururi", "Contours")), (2, tr!("Modelare", "Modelling"))] {
-                    let now = if !self.contours { 0 } else if self.plan.modelling { 2 } else { 1 };
+                    let now = if self.modelling { 2 } else if self.contours { 1 } else { 0 };
                     let b = egui::Button::new(RichText::new(name).color(if now == tab { p.on_accent } else { p.text })).fill(if now == tab { p.accent } else { p.field });
                     if ui.add(b).clicked() {
-                        self.contours = tab > 0;
-                        self.plan.modelling = tab == 2;
+                        self.contours = tab == 1;
+                        self.modelling = tab == 2;
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -418,7 +435,7 @@ impl App {
                     if ui.add_sized([ui.available_width(), 38.0], egui::Button::new(tr!(format!("{}  Oprește", icon::STOP), format!("{}  Stop", icon::STOP)))).clicked() {
                         j.cancel.store(true, Ordering::Relaxed);
                     }
-                } else if !(self.contours && self.plan.modelling) {
+                } else if !self.modelling {
                     let ready = self.cloud.is_some();
                     let label = if self.contours { tr!(format!("{}  Extrage conturul", icon::LINE_SEGMENTS), format!("{}  Extract contour", icon::LINE_SEGMENTS)) } else { tr!(format!("{}  Reconstruiește suprafața", icon::POLYGON), format!("{}  Reconstruct surface", icon::POLYGON)) };
                     let text = RichText::new(label).font(bold(14.5)).color(if ready { p.on_accent } else { p.dim });
@@ -465,6 +482,10 @@ impl App {
                     row(ui, &p, tr!("Culoare", "Colour"), if c.colourful { "RGB" } else if c.has_rgb { tr!("tonuri de gri", "greyscale") } else { tr!("fără", "none") });
                 }
                 gap(ui);
+                if self.modelling {
+                    self.model.ui_left(ui, &p);
+                    return;
+                }
                 if self.contours {
                     if let Some(c) = self.cloud.clone() {
                         self.plan.ui_left(ui, &p, &c);
@@ -548,11 +569,20 @@ impl App {
         let p = self.pal();
         egui::SidePanel::right("right").exact_width(250.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.modelling {
+                    self.model.ui_right(ui, &p);
+                    ui.add_space(12.0);
+                    let b = egui::Button::new(RichText::new(tr!(format!("{}  Exportă IFC", icon::EXPORT), format!("{}  Export IFC", icon::EXPORT))).color(p.on_accent)).fill(p.accent);
+                    if ui.add_enabled_ui(self.job.is_none() && !self.model.members.is_empty(), |ui| ui.add_sized([ui.available_width(), 36.0], b)).inner.clicked() {
+                        self.save_ifc();
+                    }
+                    return;
+                }
                 if self.contours {
                     if self.plan.ui_right(ui, &p) && self.job.is_none() {
                         self.save_contours();
                     }
-                    if !self.plan.members.is_empty() || self.detection.is_some() {
+                    if self.detection.is_some() {
                         ui.add_space(6.0);
                         let b = egui::Button::new(RichText::new(tr!(format!("{}  Exportă IFC", icon::EXPORT), format!("{}  Export IFC", icon::EXPORT))).color(p.on_accent)).fill(p.accent);
                         if ui.add_enabled_ui(self.job.is_none(), |ui| ui.add_sized([ui.available_width(), 34.0], b)).inner.clicked() {
@@ -632,8 +662,21 @@ impl App {
             if r.double_clicked() {
                 s.cam.fit(self.core[0], self.core[1]);
             }
+            if self.modelling && r.clicked() {
+                if let (Some(m), Some(c)) = (r.interact_pointer_pos(), self.cloud.clone()) {
+                    match self.pick(rect, m) {
+                        Some(at) => self.model.place(&c, at),
+                        None => {}
+                    }
+                }
+            }
+            let solids = self.model.solids();
+            if solids != self.solids {
+                self.renderer.lock().unwrap().set_solids(solids.clone());
+                self.solids = solids;
+            }
             // ---- 3D
-            let (renderer, scene) = (self.renderer.clone(), s.clone());
+            let (renderer, scene) = (self.renderer.clone(), self.scene.clone());
             ui.painter().add(egui::PaintCallback {
                 rect,
                 callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
@@ -642,7 +685,34 @@ impl App {
                 })),
             });
             self.overlay(ui, rect, &p);
+            if self.modelling {
+                if let Some(c) = self.cloud.clone() {
+                    self.model.ui_inset(ui, rect, &p, &c);
+                }
+            }
         });
+    }
+
+    /// The scan point under the cursor: of those drawn within 6 px of it, the nearest to the eye.
+    fn pick(&self, rect: egui::Rect, at: egui::Pos2) -> Option<[f32; 3]> {
+        use rayon::prelude::*;
+        let c = self.cloud.as_ref()?;
+        let s = &self.scene;
+        let (m, _, _) = s.cam.matrix(rect.width() / rect.height().max(1.0), s.min, s.max);
+        let n = (c.points.len() as f32 * s.share) as usize;
+        c.points[..n]
+            .par_iter()
+            .filter(|p| p.pos[2] >= s.cut[0] && p.pos[2] <= s.cut[1])
+            .filter_map(|p| {
+                let q = m * nalgebra::Vector4::new(p.pos[0], p.pos[1], p.pos[2], 1.0);
+                if q.w <= 0.0 {
+                    return None;
+                }
+                let (x, y) = (rect.left() + (q.x / q.w + 1.0) * 0.5 * rect.width(), rect.top() + (1.0 - q.y / q.w) * 0.5 * rect.height());
+                ((x - at.x).powi(2) + (y - at.y).powi(2) < 36.0).then_some((q.z / q.w, p.pos))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p)| p)
     }
 
     /// The start screen.

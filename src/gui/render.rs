@@ -44,7 +44,7 @@ impl Camera {
         2.0 * self.dist * (FOV * 0.5).tan() / height.max(1.0)
     }
     /// view-projection, near, far
-    fn matrix(&self, aspect: f32, min: [f32; 3], max: [f32; 3]) -> (Matrix4<f32>, f32, f32) {
+    pub fn matrix(&self, aspect: f32, min: [f32; 3], max: [f32; 3]) -> (Matrix4<f32>, f32, f32) {
         let [_, up, back] = self.axes();
         let mid = (Vector3::from(min) + Vector3::from(max)) * 0.5;
         let radius = ((Vector3::from(max) - Vector3::from(min)).norm() * 0.6).max(0.01);
@@ -155,6 +155,7 @@ struct Buffers {
     empty: glow::VertexArray,
     cloud: (glow::VertexArray, glow::Buffer),
     mesh: (glow::VertexArray, glow::Buffer, glow::Buffer),
+    solids: (glow::VertexArray, glow::Buffer),
     grid: (glow::VertexArray, glow::Buffer),
     fbo: glow::Framebuffer,
     tex: [glow::Texture; 2],
@@ -167,15 +168,26 @@ pub struct Renderer {
     new_cloud: Option<Arc<Cloud>>,
     new_mesh: Option<Arc<Mesh>>,
     new_grid: Option<Vec<[f32; 3]>>,
+    new_solids: Option<Vec<Solid>>,
     points: usize,
+    solid_vertices: usize,
     indices: usize,
     lines: usize,
 }
 
 /// The bytes of a slice of plain numbers.
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
-    // only used with padding-free types: Pt, MeshVertex, [f32; 3] and [u32; 3]
+    // only used with padding-free types: Pt, MeshVertex, Solid, [f32; 3] and [u32; 3]
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+/// A corner of a modelled element: position, normal, colour; three make a triangle.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct Solid {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub rgba: [u8; 4],
 }
 
 #[repr(C)]
@@ -221,6 +233,9 @@ impl Renderer {
     }
     pub fn set_mesh(&mut self, m: Arc<Mesh>) {
         self.new_mesh = Some(m);
+    }
+    pub fn set_solids(&mut self, s: Vec<Solid>) {
+        self.new_solids = Some(s);
     }
 
     /// `vp`: left, bottom, width, height in pixels.
@@ -293,6 +308,18 @@ impl Renderer {
                 }
             }
 
+            // the modelled elements, in their own colours, pulled a little in front of the scanned surface they sit on
+            if self.solid_vertices > 0 {
+                gl.uniform_1_i32(u("mode").as_ref(), Color::Rgb as i32);
+                gl.uniform_1_f32(u("gain").as_ref(), 1.0);
+                gl.uniform_1_i32(kind.as_ref(), 1);
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(-2.0, -2.0);
+                gl.bind_vertex_array(Some(b.solids.0));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.solid_vertices as i32);
+                gl.disable(glow::POLYGON_OFFSET_FILL);
+            }
+
             // ---- the texture, into the window
             gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
             gl.viewport(vp[0], vp[1], vp[2], vp[3]);
@@ -327,6 +354,10 @@ impl Renderer {
         if let Some(c) = self.new_cloud.take() {
             fill(glow::ARRAY_BUFFER, b.cloud.1, bytes(&c.points));
             self.points = c.points.len();
+        }
+        if let Some(v) = self.new_solids.take() {
+            fill(glow::ARRAY_BUFFER, b.solids.1, bytes(&v));
+            self.solid_vertices = v.len();
         }
         if let Some(g) = self.new_grid.take() {
             fill(glow::ARRAY_BUFFER, b.grid.1, bytes(&g));
@@ -378,6 +409,7 @@ impl Buffers {
         let cloud = array(20, &[(0, 3, f, false, 0), (2, 4, u, true, 12), (3, 1, u, false, 16)]);
         let grid = array(12, &[(0, 3, f, false, 0)]);
         let mesh = array(28, &[(0, 3, f, false, 0), (1, 3, f, false, 12), (2, 4, u, true, 24)]);
+        let solids = array(28, &[(0, 3, f, false, 0), (1, 3, f, false, 12), (2, 4, u, true, 24)]);
         let ib = gl.create_buffer().expect("ibo");
         gl.bind_vertex_array(Some(mesh.0));
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ib));
@@ -388,6 +420,7 @@ impl Buffers {
             empty: gl.create_vertex_array().expect("vao"),
             cloud,
             mesh: (mesh.0, mesh.1, ib),
+            solids,
             grid,
             fbo: gl.create_framebuffer().expect("fbo"),
             tex: [gl.create_texture().expect("texture"), gl.create_texture().expect("texture")],

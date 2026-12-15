@@ -56,24 +56,7 @@ impl Member {
     pub fn describe(&self) -> String {
         format!("{}  ·  {:.2} m  ·  ±{:.1} mm  ·  {:.0} %", self.item.name, self.length, self.rms * 1000.0, self.covered * 100.0)
     }
-    /// Where the axis crosses `pl`, in the cut's own coordinates, if it runs across it within the element.
-    pub fn crossing(&self, pl: &Plane) -> Option<(P2, f64)> {
-        let n = [pl.n.x, pl.n.y, pl.n.z];
-        let along = dot(self.axis, n);
-        if along.abs() < 0.98 {
-            return None;
-        }
-        let o = [pl.origin.x, pl.origin.y, pl.origin.z];
-        let t = dot(sub(o, self.start), n) / along;
-        if t < -0.01 || t > self.length + 0.01 {
-            return None;
-        }
-        let p = sub(add(self.start, mul(self.axis, t)), o);
-        let (u, v) = ([pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z]);
-        // the section's x axis seen in the cut, flipped with the axis so the outline is not mirrored
-        let x = mul(self.xdir, along.signum());
-        Some(([dot(p, u), dot(p, v)], dot(x, v).atan2(dot(x, u))))
-    }
+
 }
 
 fn dot(a: P3, b: P3) -> f64 {
@@ -225,6 +208,52 @@ fn polish(sec: &Section, pts: &[P2], mut best: Fit, tol: f64) -> Fit {
         }
     }
     best
+}
+
+/// The direction of the element under a click: the normals of a pipe or a steel section all lie across its axis,
+/// so the axis is the direction none of them has (least eigenvector of the sum of n nᵀ). `None` on a flat patch,
+/// where every normal is the same and any direction along the face would do. Snaps to X, Y or Z within 8 degrees.
+pub fn axis_at(pts: &[P3], at: P3) -> Option<P3> {
+    use nalgebra::{Matrix3, SymmetricEigen, Vector3};
+    let mut near: Vec<Vector3<f64>> = pts.iter().filter(|p| dot(sub(**p, at), sub(**p, at)) < 0.36).map(|p| Vector3::from(*p)).collect();
+    // shortcut: at most 2000 points around the click, enough for the normals of one element
+    if near.len() > 2000 {
+        let step = near.len() / 2000 + 1;
+        near = near.into_iter().step_by(step).collect();
+    }
+    if near.len() < 30 {
+        return None;
+    }
+    let mut sum = Matrix3::zeros();
+    let mut d: Vec<(f64, usize)> = Vec::with_capacity(near.len());
+    for p in &near {
+        d.clear();
+        d.extend(near.iter().enumerate().map(|(j, q)| ((q - p).norm_squared(), j)));
+        let k = 12.min(d.len() - 1);
+        d.select_nth_unstable_by(k, |a, b| a.0.total_cmp(&b.0));
+        let mean = d[..=k].iter().fold(Vector3::zeros(), |s, &(_, j)| s + near[j]) / (k + 1) as f64;
+        let cov = d[..=k].iter().fold(Matrix3::zeros(), |s, &(_, j)| s + (near[j] - mean) * (near[j] - mean).transpose());
+        let e = SymmetricEigen::new(cov);
+        let i = (0..3).min_by(|&a, &b| e.eigenvalues[a].total_cmp(&e.eigenvalues[b])).unwrap();
+        let n = e.eigenvectors.column(i).into_owned();
+        sum += n * n.transpose();
+    }
+    let e = SymmetricEigen::new(sum);
+    let mut order = [0, 1, 2];
+    order.sort_by(|&a, &b| e.eigenvalues[a].total_cmp(&e.eigenvalues[b]));
+    // flat: the normals spread in one direction only
+    if e.eigenvalues[order[1]] < 0.04 * near.len() as f64 {
+        return None;
+    }
+    let a = e.eigenvectors.column(order[0]).into_owned().normalize();
+    let mut axis = [a.x, a.y, a.z];
+    for k in 0..3 {
+        if axis[k].abs() > 8f64.to_radians().cos() {
+            axis = [0.0; 3];
+            axis[k] = 1.0;
+        }
+    }
+    Some(axis)
 }
 
 /// The size of a family that fits the points best: each size is fitted and scored by its loss and coverage.
@@ -508,6 +537,26 @@ mod tests {
     }
 
     #[test]
+    fn the_axis_of_a_pipe_is_found_from_a_click_on_it() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let ax = [0.8f64.cos(), 0.8f64.sin(), 0.0];
+        let (x, y) = ([-ax[1], ax[0], 0.0], [0.0, 0.0, 1.0]);
+        // 0.3 m pipe, 4 m long, seen on 220 degrees
+        let pts: Vec<P3> = (0..6000)
+            .map(|_| {
+                let (t, a) = (rng.gen_range(0.0..4.0), rng.gen_range(-1.9..1.9f64));
+                let r = 0.15 + rng.gen_range(-0.002..0.002);
+                add(mul(ax, t), add(mul(x, r * a.cos()), mul(y, r * a.sin())))
+            })
+            .collect();
+        let a = axis_at(&pts, add(mul(ax, 2.0), mul(x, 0.15))).unwrap();
+        assert!(dot(a, ax).abs() > 3f64.to_radians().cos(), "{a:?}");
+        // a flat wall has no axis
+        let wall: Vec<P3> = (0..3000).map(|_| [rng.gen_range(0.0..2.0), 0.0, rng.gen_range(0.0..2.0)]).collect();
+        assert!(axis_at(&wall, [1.0, 0.0, 1.0]).is_none());
+    }
+
+    #[test]
     fn a_channel_is_turned_the_right_way_round() {
         let mut rng = StdRng::seed_from_u64(5);
         let upn = Family::Upn.items().into_iter().find(|i| i.name == "UPN 200").unwrap();
@@ -569,6 +618,14 @@ mod on_a_real_scan {
             let ax = { let v = sub(b, a); let l = dot(v, v).sqrt(); mul(v, 1.0 / l) };
             if ax[2].abs() > 0.3 { continue; }
             let mid = mul(add(a, b), 0.5);
+            // a scanned point on the pipe near its middle, in survey coordinates: a click for the 3D view
+            if let Some(q) = cloud.points.iter().map(|p| p.pos.map(|c| c as f64)).find(|q| {
+                let d = sub(*q, mid);
+                let t = dot(d, ax);
+                t.abs() < 0.3 && ((dot(d, d) - t * t).sqrt() - r as f64).abs() < 0.01
+            }) {
+                println!("pick {:.3},{:.3},{:.3}", q[0] + cloud.origin[0], q[1] + cloud.origin[1], q[2] + cloud.origin[2]);
+            }
             let ang = ax[1].atan2(ax[0]);
             let n = [ang.cos(), ang.sin(), 0.0];
             let pl = Plane::facade(ang.to_degrees(), dot(mid, n));
