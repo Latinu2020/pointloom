@@ -321,11 +321,12 @@ impl App {
         let Some(origin) = self.cloud.as_ref().map(|c| c.origin) else { return };
         let objects: Vec<_> = self.detection.iter().filter(|_| !self.modelling).flat_map(|d| d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned()).collect();
         let members = self.model.members.clone();
+        let fittings = if self.modelling { self.model.fittings.clone() } else { Vec::new() };
         let name = self.files.first().and_then(|f| f.file_stem()).map_or("model".into(), |s| s.to_string_lossy().into_owned());
         if let Some(p) = rfd::FileDialog::new().add_filter("IFC", &["ifc"]).set_file_name(format!("{name}.ifc")).save_file() {
             self.run(move |_, say| {
                 say(0.5, tr!("Scriu modelul IFC", "Writing the IFC model"));
-                ifc::write(&objects.iter().collect::<Vec<_>>(), &members, origin, &p)?;
+                ifc::write(&objects.iter().collect::<Vec<_>>(), &members, &fittings, origin, &p)?;
                 Ok(Done::Saved(p))
             });
         }
@@ -686,7 +687,7 @@ impl App {
             if self.modelling && r.clicked() {
                 if let (Some(m), Some(c)) = (r.interact_pointer_pos(), self.cloud.clone()) {
                     // a click on a modelled element selects it; anywhere else places a new one
-                    if !self.model.select_at(m, &proj) {
+                    if !self.model.select_at(m, &proj, ui.input(|i| i.modifiers.command)) {
                         if let Some(at) = self.pick(rect, m) {
                             self.model.place(&c, at);
                         }

@@ -5,7 +5,7 @@ use super::render::Solid;
 use super::theme::{bold, Palette};
 use crate::processing::catalog::{self, nearest_pipe, Family, Item, Section};
 use crate::processing::contour::Plane;
-use crate::processing::fit::{self, Member, Role};
+use crate::processing::fit::{self, Fitting, Member, Role};
 use crate::processing::Cloud;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke};
 use egui_phosphor::regular as icon;
@@ -33,8 +33,12 @@ pub struct Modeller {
     inset: Option<Inset>,
     /// the end being dragged in the 3D view: 0 start, 1 far end
     grab: Option<usize>,
-    /// the elements before each change, for Ctrl+Z
-    undo: Vec<Vec<Member>>,
+    /// elbows and tees joining the pipes
+    pub fittings: Vec<Fitting>,
+    /// the second element picked with Ctrl+click, to join to the selected one
+    second: Option<usize>,
+    /// the elements and fittings before each change, for Ctrl+Z
+    undo: Vec<(Vec<Member>, Vec<Fitting>)>,
     /// the end arrows, drawn over the 3D view once it is painted
     arrows: Vec<Shape>,
     /// the section box: points outside it are left out of every fit
@@ -58,7 +62,7 @@ impl Default for Modeller {
     fn default() -> Self {
         // the catalogue files imported before
         catalog::load_saved();
-        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None }
+        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None }
     }
 }
 
@@ -66,6 +70,8 @@ const PIPE: [u8; 3] = [70, 160, 225];
 const STEEL: [u8; 3] = [225, 115, 70];
 const WALL: [u8; 3] = [200, 200, 210];
 const SLAB: [u8; 3] = [175, 150, 115];
+const FITTING: [u8; 3] = [40, 120, 200];
+const SECOND: [u8; 3] = [90, 225, 235];
 const PICKED: [u8; 3] = [250, 195, 50];
 
 /// The plane through `o` across the direction `n`, its v axis as close to up as it can be.
@@ -220,9 +226,29 @@ impl Modeller {
         self.inset = None;
     }
 
+    /// Joins the selected and the second pipe with an elbow or a tee.
+    fn join(&mut self) {
+        let (Some(i), Some(j)) = (self.selected, self.second) else { return };
+        let (mut a, mut b) = (self.members[i].clone(), self.members[j].clone());
+        match fit::connect(&mut a, &mut b) {
+            Ok(f) => {
+                self.keep();
+                (self.members[i], self.members[j]) = (a, b);
+                self.said = match &f {
+                    Fitting::Elbow { angle, .. } => tr!(format!("Cot de {:.0}° adăugat.", angle.to_degrees()), format!("{:.0}° elbow added.", angle.to_degrees())),
+                    Fitting::Tee { .. } => tr!("Teu adăugat.", "Tee added.").into(),
+                };
+                self.fittings.push(f);
+                self.second = None;
+                self.inset = None;
+            }
+            Err(e) => self.said = e.into(),
+        }
+    }
+
     /// Remembers the elements as they are, before a change.
     fn keep(&mut self) {
-        self.undo.push(self.members.clone());
+        self.undo.push((self.members.clone(), self.fittings.clone()));
         if self.undo.len() > 50 {
             self.undo.remove(0);
         }
@@ -232,13 +258,15 @@ impl Modeller {
         self.keep();
         self.members.remove(i);
         self.selected = None;
+        self.second = None;
         self.inset = None;
         self.said = tr!("Element șters. Ctrl+Z îl aduce înapoi.", "Element deleted. Ctrl+Z brings it back.").into();
     }
 
     fn back(&mut self) {
-        if let Some(m) = self.undo.pop() {
-            self.members = m;
+        if let Some((m, f)) = self.undo.pop() {
+            (self.members, self.fittings) = (m, f);
+            self.second = None;
             self.selected = self.selected.filter(|&i| i < self.members.len());
             self.inset = None;
             self.said = tr!("Anulat.", "Undone.").into();
@@ -260,7 +288,8 @@ impl Modeller {
     }
 
     /// Selects the element drawn under `at`, if there is one.
-    pub fn select_at(&mut self, at: Pos2, proj: &dyn Fn([f64; 3]) -> Option<Pos2>) -> bool {
+    /// With `add` (Ctrl), the element becomes the second one, to join to the selected one.
+    pub fn select_at(&mut self, at: Pos2, proj: &dyn Fn([f64; 3]) -> Option<Pos2>, add: bool) -> bool {
         let mut best: Option<(f32, usize)> = None;
         for (i, m) in self.members.iter().enumerate() {
             let end = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
@@ -275,13 +304,19 @@ impl Modeller {
             }
         }
         let Some((_, i)) = best else { return false };
+        if add && self.selected.is_some_and(|s| s != i) {
+            self.second = Some(i);
+            self.said = tr!("Două țevi alese: apasă „Racordează” în dreapta pentru cot sau teu.", "Two pipes picked: press “Join” on the right for an elbow or a tee.").into();
+            return true;
+        }
+        self.second = None;
         self.selected = Some(i);
         self.said = self.members[i].describe();
         true
     }
 
-    /// The arrows at both ends of the selected element: drag one to stretch or shorten the element at that end.
-    /// True while an arrow is held, so the camera stays still.
+    /// The arrows of the selected element: one at each end, and for a wall or slab one on each side as well, so all
+    /// four edges can be dragged. True while an arrow is held, so the camera stays still.
     pub fn ui_handles(&mut self, ui: &egui::Ui, r: &egui::Response, proj: &dyn Fn([f64; 3]) -> Option<Pos2>) -> bool {
         self.arrows.clear();
         let Some(i) = self.selected.filter(|&i| i < self.members.len()) else {
@@ -289,57 +324,83 @@ impl Modeller {
             return false;
         };
         let m = &self.members[i];
-        let end = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
-        let (Some(a), Some(b)) = (proj(m.start), proj(end)) else { return false };
-        // screen pixels per metre along the axis; nothing to drag when the element points at the eye
-        let per = (b - a) / m.length as f32;
-        if per.length() < 0.5 || (b - a).length() < 2.0 {
-            return false;
+        let (s, a, x) = (Vector3::from(m.start), Vector3::from(m.axis), Vector3::from(m.xdir));
+        let mid = s + a * (m.length / 2.0);
+        let width = if let Section::Rect { w, .. } = m.item.sec { Some(w) } else { None };
+        // each handle: where it sits and which way is out, in the scan
+        let mut world = vec![(s, -a), (s + a * m.length, a)];
+        if let Some(w) = width {
+            world.extend([(mid - x * (w / 2.0), -x), (mid + x * (w / 2.0), x)]);
         }
-        let dir = per.normalized();
-        let grips = [a - dir * 34.0, b + dir * 34.0];
-        let pointer = ui.input(|i| i.pointer.press_origin());
+        let v3 = |v: Vector3<f64>| [v.x, v.y, v.z];
+        // on the screen: the base, and pixels per metre outward; none when that edge points at the eye
+        let handles: Vec<Option<(Pos2, egui::Vec2)>> = world
+            .iter()
+            .map(|&(w, e)| {
+                let (b, t) = (proj(v3(w))?, proj(v3(w + e * 0.1))?);
+                let per = (t - b) / 0.1;
+                (per.length() > 1.0).then_some((b, per))
+            })
+            .collect();
+        let grip = |k: usize| handles[k].map(|(b, per)| b + per.normalized() * 34.0);
+        let near = |k: usize, p: Pos2| handles[k].is_some_and(|(b, _)| (b - p).length() < 10.0) || grip(k).is_some_and(|g| (g - p).length() < 14.0);
+        let press = ui.input(|i| i.pointer.press_origin());
         if r.drag_started_by(egui::PointerButton::Primary) {
-            self.grab = pointer.and_then(|p| (0..2).find(|&k| (grips[k] - p).length() < 14.0 || ([a, b][k] - p).length() < 10.0));
+            self.grab = press.and_then(|p| (0..handles.len()).find(|&k| near(k, p)));
             if self.grab.is_some() {
                 self.keep();
             }
         }
-        if let Some(k) = self.grab {
+        if let Some((k, Some((_, per)))) = self.grab.map(|k| (k, handles.get(k).copied().flatten())) {
+            // metres the edge moves outward
             let t = (r.drag_delta().dot(per) / per.length_sq()) as f64;
             let m = &mut self.members[i];
-            if k == 0 && m.length - t > 0.01 {
-                m.start = [0, 1, 2].map(|j| m.start[j] + m.axis[j] * t);
-                m.length -= t;
-            } else if k == 1 {
-                m.length = (m.length + t).max(0.01);
+            let shift = |m: &mut Member, d: Vector3<f64>| m.start = [m.start[0] + d.x, m.start[1] + d.y, m.start[2] + d.z];
+            match k {
+                0 if m.length + t > 0.01 => {
+                    shift(m, -a * t);
+                    m.length += t;
+                }
+                1 => m.length = (m.length + t).max(0.01),
+                2 | 3 => {
+                    if let Section::Rect { w, h } = m.item.sec {
+                        let t = t.max(0.02 - w);
+                        m.item.sec = Section::Rect { w: w + t, h };
+                        shift(m, x * (if k == 3 { t } else { -t } / 2.0));
+                    }
+                }
+                _ => {}
             }
-            if r.drag_stopped() || !r.dragged() {
+            if !r.dragged() {
                 self.grab = None;
                 self.inset = None;
             }
         }
-        // draw: a red arrow out of each end, a blue grip at the end itself
+        // draw: a red arrow out of each edge, a blue grip on the edge itself
         let paint = ui.painter();
         let mut shapes = Vec::new();
         let hover = r.hover_pos();
-        for k in 0..2 {
-            let (base, tip) = ([a, b][k], grips[k]);
-            let hot = self.grab == Some(k) || hover.is_some_and(|h| (tip - h).length() < 14.0 || (base - h).length() < 10.0);
+        for k in 0..handles.len() {
+            let Some((base, per)) = handles[k] else { continue };
+            let out = per.normalized();
+            let tip = base + out * 34.0;
+            let hot = self.grab == Some(k) || hover.is_some_and(|h| near(k, h));
             let col = if hot { Color32::from_rgb(255, 120, 100) } else { Color32::from_rgb(225, 60, 50) };
-            let out = if k == 0 { -dir } else { dir };
             shapes.push(Shape::line_segment([base, tip], Stroke::new(if hot { 4.0_f32 } else { 3.0 }, col)));
             let side = vec2(-out.y, out.x) * 7.0;
             shapes.push(Shape::convex_polygon(vec![tip + out * 12.0, tip + side, tip - side], col, Stroke::NONE));
             shapes.push(Shape::circle_filled(base, if hot { 7.0 } else { 6.0 }, Color32::WHITE));
             shapes.push(Shape::circle_filled(base, if hot { 5.5 } else { 4.5 }, Color32::from_rgb(40, 90, 230)));
         }
-        if self.grab.is_some() || hover.is_some_and(|h| grips.iter().chain([&a, &b]).any(|g| (*g - h).length() < 14.0)) {
+        let shown = self.grab.or_else(|| hover.and_then(|h| (0..handles.len()).find(|&k| near(k, h))));
+        if let (Some(k), Some((base, _))) = (shown, shown.and_then(|k| handles[k])) {
             let m = &self.members[i];
-            let mid = a + (b - a) * 0.5 - vec2(0.0, 18.0);
-            let txt = format!("{:.3} m", m.length);
+            let txt = match (k, m.item.sec) {
+                (2 | 3, Section::Rect { w, .. }) => format!("{} {w:.3} m", tr!("lățime", "width")),
+                _ => format!("{} {:.3} m", tr!("lungime", "length"), m.length),
+            };
             let galley = paint.layout_no_wrap(txt, bold(13.5), Color32::WHITE);
-            let back = Rect::from_center_size(mid, galley.size() + vec2(14.0, 8.0));
+            let back = Rect::from_center_size(base - vec2(0.0, 26.0), galley.size() + vec2(14.0, 8.0));
             shapes.push(Shape::rect_filled(back, 5.0, Color32::from_black_alpha(190)));
             shapes.push(Shape::galley(back.center() - galley.size() / 2.0, galley, Color32::WHITE));
         }
@@ -350,9 +411,14 @@ impl Modeller {
     /// The elements as shaded triangles for the 3D view.
     pub fn solids(&self) -> Vec<Solid> {
         let mut out = Vec::new();
-        for (i, m) in self.members.iter().enumerate() {
+        let tees: Vec<Member> = self.fittings.iter().flat_map(|f| f.pieces()).collect();
+        for (i, m) in self.members.iter().chain(&tees).enumerate() {
             let rgb = if self.selected == Some(i) {
                 PICKED
+            } else if self.second == Some(i) {
+                SECOND
+            } else if i >= self.members.len() {
+                FITTING
             } else {
                 match m.role {
                     Role::Pipe => PIPE,
@@ -381,6 +447,33 @@ impl Modeller {
                 for tri in fill(&o) {
                     for k in tri {
                         put(at(o[k], t), n);
+                    }
+                }
+            }
+        }
+        // elbows: rings of the pipe circle along the arc
+        for f in &self.fittings {
+            let Fitting::Elbow { item, start, centre, normal, angle, .. } = f else { continue };
+            let r = item.sec.diag() / 2.0;
+            let (c, n) = (Vector3::from(*centre), Vector3::from(*normal));
+            let steps = ((angle.to_degrees() / 6.0).ceil() as usize).max(4);
+            let ring = |s: usize| -> Vec<(Vector3<f64>, Vector3<f64>)> {
+                let t = angle * s as f64 / steps as f64;
+                let q = Vector3::from(fit::turn([start[0] - centre[0], start[1] - centre[1], start[2] - centre[2]], *normal, t));
+                let e = q.normalize();
+                (0..24).map(|k| {
+                    let b = k as f64 / 24.0 * std::f64::consts::TAU;
+                    let d = e * b.cos() + n * b.sin();
+                    (c + q + d * r, d)
+                }).collect()
+            };
+            let mut put = |p: Vector3<f64>, d: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [d.x as f32, d.y as f32, d.z as f32], rgba: [FITTING[0], FITTING[1], FITTING[2], 255] });
+            for s in 0..steps {
+                let (r0, r1) = (ring(s), ring(s + 1));
+                for k in 0..24 {
+                    let l = (k + 1) % 24;
+                    for v in [r0[k], r0[l], r1[l], r0[k], r1[l], r1[k]] {
+                        put(v.0, v.1);
                     }
                 }
             }
@@ -493,6 +586,7 @@ impl Modeller {
         Self::step(ui, p, "3", tr!("Clic pe element în 3D", "Click the element in 3D"));
         ui.label(RichText::new(tr!("Dă clic pe suprafața țevii sau a profilului. Rotești cu clic-tras, muți cu clic dreapta.", "Click on the surface of the pipe or section. Drag to rotate, right-drag to pan.")).size(12.0).color(p.dim));
         ui.label(RichText::new(tr!("Clic pe un element modelat îl selectează. Trage săgețile roșii de la capete ca să-l lungești sau scurtezi. Delete îl șterge, Ctrl+Z anulează.", "A click on a modelled element selects it. Drag the red arrows at its ends to lengthen or shorten it. Delete removes it, Ctrl+Z undoes.")).size(12.0).color(p.dim));
+        ui.label(RichText::new(tr!("Cot sau teu: selectezi o țeavă, Ctrl+clic pe a doua, apoi „Racordează”.", "Elbow or tee: select one pipe, Ctrl+click the second, then “Join”.")).size(12.0).color(p.dim));
         if !self.said.is_empty() {
             ui.add_space(6.0);
             egui::Frame::none().fill(p.field).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
@@ -562,6 +656,42 @@ impl Modeller {
         });
         if let Some(i) = drop {
             self.delete(i);
+        }
+        if !self.fittings.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr!(format!("Racorduri · {}", self.fittings.len()), format!("Fittings · {}", self.fittings.len()))).font(bold(13.5)));
+            let mut gone = None;
+            for (k, f) in self.fittings.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(match f {
+                        Fitting::Elbow { item, angle, .. } => format!("{} {} · {:.0}°", tr!("Cot", "Elbow"), item.name, angle.to_degrees()),
+                        Fitting::Tee { run, branch, .. } => format!("{} {} × {}", tr!("Teu", "Tee"), run.name, branch.name),
+                    }).size(12.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(icon::TRASH).on_hover_text(tr!("Șterge racordul", "Delete the fitting")).clicked() {
+                            gone = Some(k);
+                        }
+                    });
+                });
+            }
+            if let Some(k) = gone {
+                self.keep();
+                self.fittings.remove(k);
+            }
+        }
+        if let (Some(i), Some(j)) = (self.selected, self.second) {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(RichText::new(tr!(format!("{} + {}", self.members[i].item.name, self.members[j].item.name), format!("{} + {}", self.members[i].item.name, self.members[j].item.name))).font(bold(14.0)));
+            ui.label(RichText::new(tr!("Cot dacă se întâlnesc la capete, teu dacă una intră în mijlocul celeilalte. Țevile se taie sau se prelungesc până la racord.", "An elbow when they meet end to end, a tee when one runs into the middle of the other. The pipes are cut or stretched to the fitting.")).size(12.0).color(p.dim));
+            let b = egui::Button::new(RichText::new(format!("{}  {}", icon::PLUGS_CONNECTED, tr!("Racordează", "Join"))).color(p.on_accent)).fill(p.accent);
+            if ui.add_sized([ui.available_width(), 32.0], b).clicked() {
+                self.join();
+            }
+            if ui.button(tr!("Renunță la a doua țeavă", "Drop the second pipe")).clicked() {
+                self.second = None;
+            }
+            return;
         }
         let Some(m) = self.selected.and_then(|i| self.members.get_mut(i)) else { return };
         ui.add_space(10.0);

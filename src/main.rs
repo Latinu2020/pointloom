@@ -90,7 +90,7 @@ fn detect_cli(args: &[String]) -> anyhow::Result<()> {
     }
     let all: Vec<_> = d.objects.iter().collect();
     if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("ifc")) {
-        processing::ifc::write(&all, &[], d.origin, &out)?;
+        processing::ifc::write(&all, &[], &[], d.origin, &out)?;
     } else {
         processing::dxf::write(&all, d.origin, &out)?;
     }

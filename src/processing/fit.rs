@@ -322,6 +322,125 @@ pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64)> {
     Some(if len >= wid { (centre, [u[0], u[1], 0.0], len, wid, share) } else { (centre, [v[0], v[1], 0.0], wid, len, share) })
 }
 
+/// A pipe fitting joining two modelled pipes.
+#[derive(Clone, Debug)]
+pub enum Fitting {
+    /// a bend: the arc leaves `start` along `dir` and turns about `centre`, round `normal`, by `angle`
+    Elbow { item: Item, start: P3, dir: P3, centre: P3, normal: P3, angle: f64 },
+    /// a branch off a run: the run piece is centred on `at`, the branch piece leaves `at` along `branch_dir`;
+    /// both reach `reach` from `at`
+    Tee { run: Item, branch: Item, at: P3, run_dir: P3, branch_dir: P3, reach: f64 },
+}
+
+fn cross(a: P3, b: P3) -> P3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn unit(a: P3) -> P3 {
+    mul(a, 1.0 / dot(a, a).sqrt().max(1e-12))
+}
+/// `v` turned about the unit axis `n` by `t` (right hand).
+pub fn turn(v: P3, n: P3, t: f64) -> P3 {
+    let (s, c) = t.sin_cos();
+    add(add(mul(v, c), mul(cross(n, v), s)), mul(n, dot(n, v) * (1.0 - c)))
+}
+
+impl Fitting {
+    /// The straight pieces of a tee, as members to draw and write.
+    pub fn pieces(&self) -> Vec<Member> {
+        match self {
+            Fitting::Elbow { .. } => Vec::new(),
+            Fitting::Tee { run, branch, at, run_dir, branch_dir, reach } => {
+                let side = |d: P3| unit(cross(d, if d[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
+                let piece = |item: &Item, start: P3, axis: P3, length: f64| Member { role: Role::Pipe, item: item.clone(), start, axis, xdir: side(axis), length, rms: 0.0, covered: 0.0 };
+                vec![piece(run, sub(*at, mul(*run_dir, *reach)), *run_dir, 2.0 * reach), piece(branch, *at, *branch_dir, *reach)]
+            }
+        }
+    }
+}
+
+/// Joins two pipes: an elbow when they meet end to end, a tee when one runs into the middle of the other. The pipes
+/// are cut back or stretched to the ends of the fitting. Elbows are long radius (1.5 diameters).
+pub fn connect(a: &mut Member, b: &mut Member) -> Result<Fitting, &'static str> {
+    if a.role != Role::Pipe || b.role != Role::Pipe {
+        return Err(tr!("Racordurile se fac doar între țevi.", "Fittings join pipes only."));
+    }
+    let (da, db) = (a.item.sec.diag(), b.item.sec.diag());
+    // the closest points of the two axes
+    let w0 = sub(a.start, b.start);
+    let (aa, ab, bb, ad, bd) = (dot(a.axis, a.axis), dot(a.axis, b.axis), dot(b.axis, b.axis), dot(a.axis, w0), dot(b.axis, w0));
+    let den = aa * bb - ab * ab;
+    if den < 1e-4 {
+        return Err(tr!("Țevile sunt paralele: nu se pot racorda cu un cot sau un teu.", "The pipes are parallel: no elbow or tee joins them."));
+    }
+    let (ta, tb) = ((ab * bd - bb * ad) / den, (aa * bd - ab * ad) / den);
+    let (pa, pb) = (add(a.start, mul(a.axis, ta)), add(b.start, mul(b.axis, tb)));
+    if dot(sub(pa, pb), sub(pa, pb)).sqrt() > da.max(db) / 2.0 + 0.05 {
+        return Err(tr!("Axele țevilor nu se întâlnesc: aliniază-le întâi.", "The pipe axes do not meet: line them up first."));
+    }
+    let inner = |t: f64, m: &Member, d: f64| t > d && t < m.length - d;
+    match (inner(ta, a, da), inner(tb, b, db)) {
+        (false, false) => elbow(a, b, mul(add(pa, pb), 0.5)),
+        (true, false) => tee(a, b, pa),
+        (false, true) => tee(b, a, pb),
+        (true, true) => Err(tr!("Țevile se încrucișează la mijloc: nu e nici cot, nici teu.", "The pipes cross in their middles: neither an elbow nor a tee.")),
+    }
+}
+
+/// The direction `m` leaves `p` in, and whether its start is the end at `p`.
+fn leaving(m: &Member, p: P3) -> (P3, bool) {
+    let end = add(m.start, mul(m.axis, m.length));
+    let at_start = dot(sub(p, m.start), sub(p, m.start)) < dot(sub(p, end), sub(p, end));
+    (if at_start { m.axis } else { mul(m.axis, -1.0) }, at_start)
+}
+
+/// Moves the end of `m` at `p` to `to`, on its axis.
+fn trim(m: &mut Member, at_start: bool, to: P3) {
+    let end = add(m.start, mul(m.axis, m.length));
+    if at_start {
+        m.length = dot(sub(end, to), m.axis);
+        m.start = to;
+    } else {
+        m.length = dot(sub(to, m.start), m.axis);
+    }
+}
+
+fn elbow(a: &mut Member, b: &mut Member, p: P3) -> Result<Fitting, &'static str> {
+    let ((u, sa), (w, sb)) = (leaving(a, p), leaving(b, p));
+    let bend = std::f64::consts::PI - dot(u, w).clamp(-1.0, 1.0).acos();
+    if bend < 1f64.to_radians() {
+        return Err(tr!("Țevile sunt în prelungire: nu e nevoie de cot.", "The pipes are in line: no elbow is needed."));
+    }
+    let r = 1.5 * a.item.sec.diag();
+    let d = r * (bend / 2.0).tan();
+    let (ta, tb) = (add(p, mul(u, d)), add(p, mul(w, d)));
+    let far = |m: &Member, s: bool| if s { add(m.start, mul(m.axis, m.length)) } else { m.start };
+    if dot(sub(far(a, sa), p), u) <= d + 0.01 || dot(sub(far(b, sb), p), w) <= d + 0.01 {
+        return Err(tr!("Țevile sunt prea scurte pentru cot.", "The pipes are too short for the elbow."));
+    }
+    trim(a, sa, ta);
+    trim(b, sb, tb);
+    let centre = add(p, mul(unit(add(u, w)), r / (bend / 2.0).cos()));
+    let mut normal = unit(cross(u, w));
+    // the arc must reach b's end: turn the other way round if it does not
+    if dot(sub(add(centre, turn(sub(ta, centre), normal, bend)), tb), sub(add(centre, turn(sub(ta, centre), normal, bend)), tb)) > 1e-6 {
+        normal = mul(normal, -1.0);
+    }
+    Ok(Fitting::Elbow { item: a.item.clone(), start: ta, dir: mul(u, -1.0), centre, normal, angle: bend })
+}
+
+fn tee(run: &mut Member, branch: &mut Member, at: P3) -> Result<Fitting, &'static str> {
+    let (dr, dbr) = (run.item.sec.diag(), branch.item.sec.diag());
+    let reach = 0.5 * (dr + dbr);
+    let (w, sb) = leaving(branch, at);
+    let to = add(at, mul(w, reach));
+    let far = if sb { add(branch.start, mul(branch.axis, branch.length)) } else { branch.start };
+    if dot(sub(far, at), w) <= reach + 0.01 {
+        return Err(tr!("Ramificația e prea scurtă pentru teu.", "The branch is too short for the tee."));
+    }
+    trim(branch, sb, to);
+    Ok(Fitting::Tee { run: run.item.clone(), branch: branch.item.clone(), at, run_dir: run.axis, branch_dir: w, reach })
+}
+
 /// Settles a section placed by hand onto the points near it: within a few centimetres and degrees of where it is.
 pub fn refine(sec: &Section, pts: &[P2], centre: P2, angle: f64, tol: f64) -> Option<Fit> {
     let near = window(pts, centre, 0.6 * sec.diag() + 3.0 * tol);
@@ -671,6 +790,40 @@ mod tests {
         let f = refine(&hea.sec, &pts, [0.53, 0.175], 3f64.to_radians(), 0.008).unwrap();
         assert!((f.centre[0] - c[0]).hypot(f.centre[1] - c[1]) < 0.003, "{f:?}");
         assert!(f.angle.abs() < 0.6f64.to_radians(), "{f:?}");
+    }
+
+    fn pipe(start: P3, axis: P3, length: f64) -> Member {
+        let it = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
+        Member { role: Role::Pipe, item: it, start, axis: unit(axis), xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 0.0 }
+    }
+
+    #[test]
+    fn two_pipes_meeting_at_a_corner_get_an_elbow() {
+        // one along x ending at the origin, one along y starting there
+        let (mut a, mut b) = (pipe([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0), pipe([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 4.0));
+        let Fitting::Elbow { start, centre, normal, angle, .. } = connect(&mut a, &mut b).unwrap() else { panic!() };
+        let r = 1.5 * 0.2191;
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        // the pipes stop where the bend starts, one radius from the corner
+        assert!((a.length - (5.0 - r)).abs() < 1e-9 && (b.length - (4.0 - r)).abs() < 1e-9, "{} {}", a.length, b.length);
+        assert!((b.start[1] - r).abs() < 1e-9);
+        // the arc goes from a's end to b's start
+        let end = add(centre, turn(sub(start, centre), normal, angle));
+        assert!(dot(sub(end, b.start), sub(end, b.start)) < 1e-12, "{end:?}");
+    }
+
+    #[test]
+    fn a_pipe_running_into_another_gets_a_tee() {
+        let mut run = pipe([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0);
+        // the branch stops 3 cm short of the run's axis, as a scan leaves it
+        let mut branch = pipe([0.0, 3.0, 0.02], [0.0, -1.0, 0.0], 2.97);
+        let Fitting::Tee { at, branch_dir, reach, .. } = connect(&mut run, &mut branch).unwrap() else { panic!() };
+        assert!(at[0].abs() < 1e-9 && at[1].abs() < 1e-9);
+        assert!((branch_dir[1] - 1.0).abs() < 1e-9);
+        // the branch now ends on the side of the tee
+        let end = add(branch.start, mul(branch.axis, branch.length));
+        assert!((end[1] - reach).abs() < 1e-9, "{end:?}");
+        assert!((run.length - 10.0).abs() < 1e-12);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! no rooms and no materials.
 use super::catalog::{nearest_pipe, Item, Section};
 use super::detect::{Kind, Object, Shape};
-use super::fit::{Member, Role};
+use super::fit::{Fitting, Member, Role};
 use anyhow::{Context, Result};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::fmt::Write as _;
@@ -209,7 +209,7 @@ fn profile(f: &mut File, it: &Item) -> usize {
 }
 
 /// `members` are the elements placed from the catalogue; they are written as their exact section swept along the axis.
-pub fn write(objects: &[&Object], members: &[Member], origin: [f64; 3], path: &Path) -> Result<()> {
+pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], origin: [f64; 3], path: &Path) -> Result<()> {
     let mut f = File { body: String::new(), n: 0, rng: StdRng::seed_from_u64(0x1fc4) };
     let g = |f: &mut File| f.guid();
 
@@ -287,6 +287,50 @@ pub fn write(objects: &[&Object], members: &[Member], origin: [f64; 3], path: &P
         let about = format!("Fitted to the scan, RMS {:.1} mm, outline seen {:.0} %, length {:.3} m", m.rms * 1000.0, m.covered * 100.0, m.length);
         elements.push(f.add(format!("{class}('{guid}',$,'{}','{}',$,#{place},#{def},$,{tail})", text(&m.item.name), text(&about))));
     }
+    // fittings: an elbow is its circle turned about the bend centre, a tee its two straight pieces
+    for fit in fittings {
+        let shapes: Vec<usize> = match fit {
+            Fitting::Elbow { item, start, dir, centre, normal, angle } => {
+                let prof = profile(&mut f, item);
+                let d = [0, 1, 2].map(|k| centre[k] - start[k]);
+                let radius = (0..3).map(|k| d[k] * d[k]).sum::<f64>().sqrt();
+                let x = d.map(|c| c / radius);
+                // local y = z x x; the bend turns about the line through (radius, 0, 0) along local y, or against it
+                let y = [dir[1] * x[2] - dir[2] * x[1], dir[2] * x[0] - dir[0] * x[2], dir[0] * x[1] - dir[1] * x[0]];
+                let sign = if (0..3).map(|k| y[k] * normal[k]).sum::<f64>() >= 0.0 { "1." } else { "-1." };
+                let loc = f.point([start[0], start[1], start[2] - level]);
+                let ax = f.add(format!("IFCDIRECTION(({},{},{}))", r(dir[0]), r(dir[1]), r(dir[2])));
+                let xd = f.add(format!("IFCDIRECTION(({},{},{}))", r(x[0]), r(x[1]), r(x[2])));
+                let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
+                let pivot = f.point([radius, 0.0, 0.0]);
+                let along = f.add(format!("IFCDIRECTION((0.,{sign},0.))"));
+                let axis = f.add(format!("IFCAXIS1PLACEMENT(#{pivot},#{along})"));
+                vec![f.add(format!("IFCREVOLVEDAREASOLID(#{prof},#{pos},#{axis},{})", r(*angle)))]
+            }
+            Fitting::Tee { .. } => fit
+                .pieces()
+                .iter()
+                .map(|m| {
+                    let prof = profile(&mut f, &m.item);
+                    let loc = f.point([m.start[0], m.start[1], m.start[2] - level]);
+                    let ax = f.add(format!("IFCDIRECTION(({},{},{}))", r(m.axis[0]), r(m.axis[1]), r(m.axis[2])));
+                    let xd = f.add(format!("IFCDIRECTION(({},{},{}))", r(m.xdir[0]), r(m.xdir[1]), r(m.xdir[2])));
+                    let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
+                    f.add(format!("IFCEXTRUDEDAREASOLID(#{prof},#{pos},#{up},{})", r(m.length)))
+                })
+                .collect(),
+        };
+        let list: Vec<String> = shapes.iter().map(|n| format!("#{n}")).collect();
+        let shape = f.add(format!("IFCSHAPEREPRESENTATION(#{body},'Body','SweptSolid',({}))", list.join(",")));
+        let def = f.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape}))"));
+        let place = f.placement(Some(storey_place), [0.0; 3]);
+        let (name, kind) = match fit {
+            Fitting::Elbow { item, angle, .. } => (format!("{} {} {:.0}°", tr!("Cot", "Elbow"), item.name, angle.to_degrees()), ".BEND."),
+            Fitting::Tee { run, branch, .. } => (format!("{} {}x{}", tr!("Teu", "Tee"), run.name, branch.name), ".JUNCTION."),
+        };
+        let guid = g(&mut f);
+        elements.push(f.add(format!("IFCPIPEFITTING('{guid}',$,'{}',$,$,#{place},#{def},$,{kind})", text(&name))));
+    }
     if !elements.is_empty() {
         let list: Vec<String> = elements.iter().map(|n| format!("#{n}")).collect();
         let guid = g(&mut f);
@@ -338,9 +382,10 @@ mod tests {
             rms: 0.002,
             covered: 0.6,
         };
-        write(&objs.iter().collect::<Vec<_>>(), &[beam], [436000.0, 919000.0, 12.0], &path).unwrap();
+        let elbow = Fitting::Elbow { item: beam.item.clone(), start: [0.0, 0.0, 3.0], dir: [1.0, 0.0, 0.0], centre: [0.0, 0.3, 3.0], normal: [0.0, 0.0, 1.0], angle: 1.5 };
+        write(&objs.iter().collect::<Vec<_>>(), &[beam], &[elbow], [436000.0, 919000.0, 12.0], &path).unwrap();
         let s = std::fs::read_to_string(&path).unwrap();
-        for class in ["IFCPROJECT(", "IFCSITE(", "IFCBUILDING(", "IFCBUILDINGSTOREY(", "IFCWALL(", "IFCSLAB(", "IFCDOOR(", "IFCBUILDINGELEMENTPROXY(", "IFCPIPESEGMENT(", "IFCBEAM(", "IFCISHAPEPROFILEDEF(.AREA.,'HEB 200'", "IFCCIRCLEPROFILEDEF(.AREA.,'DN200'", "IFCEXTRUDEDAREASOLID("] {
+        for class in ["IFCPROJECT(", "IFCSITE(", "IFCBUILDING(", "IFCBUILDINGSTOREY(", "IFCWALL(", "IFCSLAB(", "IFCDOOR(", "IFCBUILDINGELEMENTPROXY(", "IFCPIPESEGMENT(", "IFCBEAM(", "IFCISHAPEPROFILEDEF(.AREA.,'HEB 200'", "IFCCIRCLEPROFILEDEF(.AREA.,'DN200'", "IFCEXTRUDEDAREASOLID(", "IFCREVOLVEDAREASOLID(", "IFCPIPEFITTING("] {
             assert!(s.contains(class), "{class}");
         }
         // every #n that is used was defined, and defined once
