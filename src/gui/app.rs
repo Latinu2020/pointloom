@@ -643,10 +643,21 @@ impl App {
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| self.plan.ui_view(ui, &p, &c));
                 return;
             }
+            // where a point of the scan lands on the screen, for the modelling handles and picks
+            let (mvp, _, _) = self.scene.cam.matrix(rect.width() / rect.height().max(1.0), self.scene.min, self.scene.max);
+            let proj = move |p: [f64; 3]| {
+                let q = mvp * nalgebra::Vector4::new(p[0] as f32, p[1] as f32, p[2] as f32, 1.0);
+                (q.w > 0.0).then(|| egui::pos2(rect.left() + (q.x / q.w + 1.0) * 0.5 * rect.width(), rect.top() + (1.0 - q.y / q.w) * 0.5 * rect.height()))
+            };
+            let held = self.modelling && self.model.ui_handles(ui, &r, &proj);
+            if self.modelling {
+                self.model.keys(ui.ctx());
+            }
             // ---- camera
             let s = &mut self.scene;
-            let d = r.drag_delta();
-            if r.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+            let d = if held { egui::Vec2::ZERO } else { r.drag_delta() };
+            if held {
+            } else if r.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
                 s.cam.yaw -= d.x * 0.008;
                 s.cam.pitch = (s.cam.pitch + d.y * 0.008).clamp(-1.55, 1.55);
             } else if r.dragged() {
@@ -664,9 +675,11 @@ impl App {
             }
             if self.modelling && r.clicked() {
                 if let (Some(m), Some(c)) = (r.interact_pointer_pos(), self.cloud.clone()) {
-                    match self.pick(rect, m) {
-                        Some(at) => self.model.place(&c, at),
-                        None => {}
+                    // a click on a modelled element selects it; anywhere else places a new one
+                    if !self.model.select_at(m, &proj) {
+                        if let Some(at) = self.pick(rect, m) {
+                            self.model.place(&c, at);
+                        }
                     }
                 }
             }

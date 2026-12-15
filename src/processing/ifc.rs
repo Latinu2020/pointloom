@@ -203,6 +203,8 @@ fn profile(f: &mut File, it: &Item) -> usize {
         Section::U { h, b, tw, tf } => format!("IFCUSHAPEPROFILEDEF(.AREA.,'{n}',$,{},{},{},{},$,$,$)", r(h), r(b), r(tw), r(tf)),
         Section::L { h, b, t } => format!("IFCLSHAPEPROFILEDEF(.AREA.,'{n}',$,{},{},{},$,$,$)", r(h), r(b), r(t)),
         Section::Rect { w, h } => format!("IFCRECTANGLEPROFILEDEF(.AREA.,'{n}',$,{},{})", r(w), r(h)),
+        Section::Tube { d, t } => format!("IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,'{n}',$,{},{})", r(d / 2.0), r(t)),
+        Section::Box { w, h, t } => format!("IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,'{n}',$,{},{},{},$,$)", r(w), r(h), r(t)),
     })
 }
 
@@ -279,6 +281,7 @@ pub fn write(objects: &[&Object], members: &[Member], origin: [f64; 3], path: &P
             Role::Beam => ("IFCBEAM", ".BEAM."),
             Role::Column => ("IFCCOLUMN", ".COLUMN."),
             Role::Wall => ("IFCWALL", ".STANDARD."),
+            Role::Slab => ("IFCSLAB", ".FLOOR."),
         };
         let guid = g(&mut f);
         let about = format!("Fitted to the scan, RMS {:.1} mm, outline seen {:.0} %, length {:.3} m", m.rms * 1000.0, m.covered * 100.0, m.length);

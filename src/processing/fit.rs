@@ -34,6 +34,7 @@ pub enum Role {
     Beam,
     Column,
     Wall,
+    Slab,
 }
 
 /// An element placed on the scan: a catalogue section swept along a straight axis.
@@ -98,7 +99,7 @@ fn evaluate(sec: &Section, pts: &[P2], centre: P2, angle: f64, tol: f64) -> Fit 
         if d2 < tol * tol {
             on += 1;
             sq += d2;
-            let s = match sec {
+            let s = match sec.outer() {
                 Section::Circle { .. } => (c[1].atan2(c[0]) / std::f64::consts::TAU + 0.5) * per,
                 _ => {
                     let i = (0..o.len()).find(|&i| {
@@ -141,7 +142,7 @@ fn icp(sec: &Section, pts: &[P2], guess: P2, tol: f64) -> Option<(Fit, Vec<P2>)>
         return None;
     }
     let mean = pts.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0] / pts.len() as f64, a[1] + p[1] / pts.len() as f64]);
-    let turns: Vec<f64> = match sec {
+    let turns: Vec<f64> = match sec.outer() {
         Section::Circle { .. } => vec![0.0],
         Section::I { .. } | Section::Rect { .. } => (0..12).map(|k| k as f64 * 15f64.to_radians()).collect(),
         _ => (0..24).map(|k| k as f64 * 15f64.to_radians()).collect(),
@@ -170,7 +171,7 @@ fn icp(sec: &Section, pts: &[P2], guess: P2, tol: f64) -> Option<(Fit, Vec<P2>)>
                 let pc = ps.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / m, s[1] + p[1] / m]);
                 let qc = qs.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / m, s[1] + p[1] / m]);
                 // the turn that best maps the outline points onto the scan (2D Kabsch); a circle has none
-                if !matches!(sec, Section::Circle { .. }) {
+                if !sec.round() {
                     let (mut sxx, mut sxy) = (0.0, 0.0);
                     for (p, q) in ps.iter().zip(&qs) {
                         let (p, q) = ([p[0] - pc[0], p[1] - pc[1]], [q[0] - qc[0], q[1] - qc[1]]);
@@ -254,6 +255,71 @@ pub fn axis_at(pts: &[P3], at: P3) -> Option<P3> {
         }
     }
     Some(axis)
+}
+
+/// The floor under a click: the level of the scanned top face and the rectangle it covers, grown from the click over
+/// 10 cm cells with points at that level (gaps up to 20 cm are bridged), turned to its main direction.
+/// Gives the middle of the top face, the long direction, the length, the width and the share of it with points.
+pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64)> {
+    let cell = 0.1;
+    let band = 2.0 * tol + 0.01;
+    let flat: Vec<P3> = pts.iter().copied().filter(|p| (p[2] - at[2]).abs() < band).collect();
+    let key = |p: &P3| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
+    let mut cells: std::collections::HashMap<(i64, i64), (f64, u32)> = Default::default();
+    for p in &flat {
+        let e = cells.entry(key(p)).or_default();
+        e.0 += p[2];
+        e.1 += 1;
+    }
+    let start = key(&at);
+    let start = (-2..=2).flat_map(|i| (-2..=2).map(move |j| (start.0 + i, start.1 + j))).filter(|c| cells.contains_key(c)).min_by_key(|c| (c.0 - start.0).pow(2) + (c.1 - start.1).pow(2))?;
+    let mut seen: std::collections::HashSet<(i64, i64)> = [start].into();
+    let mut todo = vec![start];
+    while let Some(c) = todo.pop() {
+        // shortcut: at most a million cells (100 x 100 m), the size of one floor
+        if seen.len() > 1_000_000 {
+            break;
+        }
+        for i in -2..=2 {
+            for j in -2..=2 {
+                let n = (c.0 + i, c.1 + j);
+                if cells.contains_key(&n) && seen.insert(n) {
+                    todo.push(n);
+                }
+            }
+        }
+    }
+    if seen.len() < 20 {
+        return None;
+    }
+    let (sum, count) = seen.iter().fold((0.0, 0u32), |a, c| (a.0 + cells[c].0, a.1 + cells[c].1));
+    let z = sum / count as f64;
+    // main direction of the cells (2D principal axis)
+    let m = seen.len() as f64;
+    let mid = seen.iter().fold([0.0, 0.0], |a, c| [a[0] + (c.0 as f64 + 0.5) * cell / m, a[1] + (c.1 as f64 + 0.5) * cell / m]);
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for c in &seen {
+        let (x, y) = ((c.0 as f64 + 0.5) * cell - mid[0], (c.1 as f64 + 0.5) * cell - mid[1]);
+        (xx, xy, yy) = (xx + x * x, xy + x * y, yy + y * y);
+    }
+    let a = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let (u, v) = ([a.cos(), a.sin()], [-a.sin(), a.cos()]);
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for c in &seen {
+        for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let q = [(c.0 as f64 + dx) * cell - mid[0], (c.1 as f64 + dy) * cell - mid[1]];
+            for (k, d) in [u, v].iter().enumerate() {
+                let t = q[0] * d[0] + q[1] * d[1];
+                lo[k] = lo[k].min(t);
+                hi[k] = hi[k].max(t);
+            }
+        }
+    }
+    let (cu, cv) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
+    let centre = [mid[0] + u[0] * cu + v[0] * cv, mid[1] + u[1] * cu + v[1] * cv, z];
+    let (len, wid) = (hi[0] - lo[0], hi[1] - lo[1]);
+    let share = (m * cell * cell / (len * wid)).min(1.0);
+    Some(if len >= wid { (centre, [u[0], u[1], 0.0], len, wid, share) } else { (centre, [v[0], v[1], 0.0], wid, len, share) })
 }
 
 /// The size of a family that fits the points best: each size is fitted and scored by its loss and coverage.
@@ -554,6 +620,27 @@ mod tests {
         // a flat wall has no axis
         let wall: Vec<P3> = (0..3000).map(|_| [rng.gen_range(0.0..2.0), 0.0, rng.gen_range(0.0..2.0)]).collect();
         assert!(axis_at(&wall, [1.0, 0.0, 1.0]).is_none());
+    }
+
+    #[test]
+    fn a_floor_is_found_from_a_click_on_it() {
+        let mut rng = StdRng::seed_from_u64(6);
+        let a = 0.3f64;
+        let (u, v) = ([a.cos(), a.sin(), 0.0], [-a.sin(), a.cos(), 0.0]);
+        // a 6 x 4 m floor at z 1.0, a 15 cm gap across it, and a table 0.75 m above it
+        let mut pts: Vec<P3> = (0..40000)
+            .filter_map(|_| {
+                let (s, t) = (rng.gen_range(0.0..6.0), rng.gen_range(0.0..4.0));
+                ((s - 3.0f64).abs() > 0.075).then(|| add(add(mul(u, s), mul(v, t)), [0.0, 0.0, 1.0 + rng.gen_range(-0.003..0.003)]))
+            })
+            .collect();
+        pts.extend((0..3000).map(|_| [rng.gen_range(1.0..2.0), rng.gen_range(1.0..2.0), 1.75]));
+        let (c, dir, len, wid, _) = slab(&pts, add(mul(u, 1.0), add(mul(v, 1.0), [0.0, 0.0, 1.0])), 0.01).unwrap();
+        assert!((len - 6.0).abs() < 0.25 && (wid - 4.0).abs() < 0.25, "{len} {wid}");
+        assert!(dot(dir, u).abs() > 0.99, "{dir:?}");
+        assert!((c[2] - 1.0).abs() < 0.005);
+        let mid = add(mul(u, 3.0), mul(v, 2.0));
+        assert!((c[0] - mid[0]).hypot(c[1] - mid[1]) < 0.15, "{c:?}");
     }
 
     #[test]

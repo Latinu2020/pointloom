@@ -3,7 +3,7 @@
 
 use super::render::Solid;
 use super::theme::{bold, Palette};
-use crate::processing::catalog::{nearest_pipe, Family, Item, Section};
+use crate::processing::catalog::{self, nearest_pipe, Family, Item, Section};
 use crate::processing::contour::{slice, Plane};
 use crate::processing::fit::{self, Member, Role};
 use crate::processing::Cloud;
@@ -31,17 +31,26 @@ pub struct Modeller {
     said: String,
     /// the scan cut across the selected element at its middle, in its section's axes
     inset: Option<(usize, Vec<[f32; 2]>)>,
+    /// the end being dragged in the 3D view: 0 start, 1 far end
+    grab: Option<usize>,
+    /// the elements before each change, for Ctrl+Z
+    undo: Vec<Vec<Member>>,
+    /// the end arrows, drawn over the 3D view once it is painted
+    arrows: Vec<Shape>,
 }
 
 impl Default for Modeller {
     fn default() -> Self {
-        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None }
+        // the catalogue files imported before
+        catalog::load_saved();
+        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new() }
     }
 }
 
 const PIPE: [u8; 3] = [70, 160, 225];
 const STEEL: [u8; 3] = [225, 115, 70];
 const WALL: [u8; 3] = [200, 200, 210];
+const SLAB: [u8; 3] = [175, 150, 115];
 const PICKED: [u8; 3] = [250, 195, 50];
 
 /// The plane through `o` across the direction `n`, its v axis as close to up as it can be.
@@ -86,6 +95,9 @@ impl Modeller {
     pub fn place(&mut self, cloud: &Cloud, at: [f32; 3]) {
         let at = at.map(|c| c as f64);
         let tol = self.tol_mm as f64 / 1000.0;
+        if self.family == Family::Slab {
+            return self.place_slab(cloud, at, tol);
+        }
         let axis = match (self.dir, self.family) {
             (Dir::X, _) => [1.0, 0.0, 0.0],
             (Dir::Y, _) => [0.0, 1.0, 0.0],
@@ -130,9 +142,165 @@ impl Modeller {
         };
         let m = fit::member(role, item, &f, &pl, t0, t1);
         self.said = m.describe();
+        self.keep();
         self.members.push(m);
         self.selected = Some(self.members.len() - 1);
         self.inset = None;
+    }
+
+    /// A floor slab under the click: its top on the scanned floor, its outline where the floor has points.
+    fn place_slab(&mut self, cloud: &Cloud, at: [f64; 3], tol: f64) {
+        let near: Vec<[f64; 3]> = cloud.points.iter().map(|p| p.pos.map(|c| c as f64)).filter(|p| (p[2] - at[2]).abs() < 0.1).collect();
+        let Some((c, dir, len, wid, share)) = fit::slab(&near, at, tol) else {
+            self.said = tr!("Nu găsesc o suprafață orizontală acolo. Dă clic pe pardoseală sau pe fața de sus a plăcii.", "No level surface there. Click on the floor or the top of the slab.").into();
+            return;
+        };
+        let thick = self.size.and_then(|i| Family::Slab.items().get(i).cloned()).map_or(0.2, |it| if let Section::Rect { h, .. } = it.sec { h } else { 0.2 });
+        // how far the floor points stray from the level found
+        let on: Vec<f64> = near.iter().filter(|p| (p[2] - c[2]).abs() < 2.0 * tol + 0.01).map(|p| p[2] - c[2]).collect();
+        let rms = (on.iter().map(|d| d * d).sum::<f64>() / on.len().max(1) as f64).sqrt();
+        let m = Member {
+            role: Role::Slab,
+            item: Item { name: format!("{} {:.0} cm", tr!("Placă", "Slab"), thick * 100.0), sec: Section::Rect { w: wid, h: thick } },
+            start: [c[0] - dir[0] * len / 2.0, c[1] - dir[1] * len / 2.0, c[2] - thick / 2.0],
+            axis: dir,
+            xdir: [-dir[1], dir[0], 0.0],
+            length: len,
+            rms,
+            covered: share,
+        };
+        self.said = m.describe();
+        self.keep();
+        self.members.push(m);
+        self.selected = Some(self.members.len() - 1);
+        self.inset = None;
+    }
+
+    /// Remembers the elements as they are, before a change.
+    fn keep(&mut self) {
+        self.undo.push(self.members.clone());
+        if self.undo.len() > 50 {
+            self.undo.remove(0);
+        }
+    }
+
+    fn delete(&mut self, i: usize) {
+        self.keep();
+        self.members.remove(i);
+        self.selected = None;
+        self.inset = None;
+        self.said = tr!("Element șters. Ctrl+Z îl aduce înapoi.", "Element deleted. Ctrl+Z brings it back.").into();
+    }
+
+    fn back(&mut self) {
+        if let Some(m) = self.undo.pop() {
+            self.members = m;
+            self.selected = self.selected.filter(|&i| i < self.members.len());
+            self.inset = None;
+            self.said = tr!("Anulat.", "Undone.").into();
+        }
+    }
+
+    /// Delete removes the selected element, Ctrl+Z undoes the last change (not while typing in a field).
+    pub fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let (del, undo) = ctx.input(|i| (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace), i.modifiers.command && i.key_pressed(egui::Key::Z)));
+        if let (true, Some(i)) = (del, self.selected) {
+            self.delete(i);
+        }
+        if undo {
+            self.back();
+        }
+    }
+
+    /// Selects the element drawn under `at`, if there is one.
+    pub fn select_at(&mut self, at: Pos2, proj: &dyn Fn([f64; 3]) -> Option<Pos2>) -> bool {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, m) in self.members.iter().enumerate() {
+            let end = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
+            let side = [0, 1, 2].map(|k| m.start[k] + m.xdir[k] * m.item.sec.diag() / 2.0);
+            let (Some(a), Some(b), Some(r)) = (proj(m.start), proj(end), proj(side)) else { continue };
+            // distance from the click to the axis on the screen, against the element's half width there
+            let ab = b - a;
+            let t = ((at - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+            let d = (a + ab * t - at).length();
+            if d < (r - a).length().max(8.0) && best.map_or(true, |b| d < b.0) {
+                best = Some((d, i));
+            }
+        }
+        let Some((_, i)) = best else { return false };
+        self.selected = Some(i);
+        self.said = self.members[i].describe();
+        true
+    }
+
+    /// The arrows at both ends of the selected element: drag one to stretch or shorten the element at that end.
+    /// True while an arrow is held, so the camera stays still.
+    pub fn ui_handles(&mut self, ui: &egui::Ui, r: &egui::Response, proj: &dyn Fn([f64; 3]) -> Option<Pos2>) -> bool {
+        self.arrows.clear();
+        let Some(i) = self.selected.filter(|&i| i < self.members.len()) else {
+            self.grab = None;
+            return false;
+        };
+        let m = &self.members[i];
+        let end = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length);
+        let (Some(a), Some(b)) = (proj(m.start), proj(end)) else { return false };
+        // screen pixels per metre along the axis; nothing to drag when the element points at the eye
+        let per = (b - a) / m.length as f32;
+        if per.length() < 0.5 || (b - a).length() < 2.0 {
+            return false;
+        }
+        let dir = per.normalized();
+        let grips = [a - dir * 34.0, b + dir * 34.0];
+        let pointer = ui.input(|i| i.pointer.press_origin());
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            self.grab = pointer.and_then(|p| (0..2).find(|&k| (grips[k] - p).length() < 14.0 || ([a, b][k] - p).length() < 10.0));
+            if self.grab.is_some() {
+                self.keep();
+            }
+        }
+        if let Some(k) = self.grab {
+            let t = (r.drag_delta().dot(per) / per.length_sq()) as f64;
+            let m = &mut self.members[i];
+            if k == 0 && m.length - t > 0.01 {
+                m.start = [0, 1, 2].map(|j| m.start[j] + m.axis[j] * t);
+                m.length -= t;
+            } else if k == 1 {
+                m.length = (m.length + t).max(0.01);
+            }
+            if r.drag_stopped() || !r.dragged() {
+                self.grab = None;
+                self.inset = None;
+            }
+        }
+        // draw: a red arrow out of each end, a blue grip at the end itself
+        let paint = ui.painter();
+        let mut shapes = Vec::new();
+        let hover = r.hover_pos();
+        for k in 0..2 {
+            let (base, tip) = ([a, b][k], grips[k]);
+            let hot = self.grab == Some(k) || hover.is_some_and(|h| (tip - h).length() < 14.0 || (base - h).length() < 10.0);
+            let col = if hot { Color32::from_rgb(255, 120, 100) } else { Color32::from_rgb(225, 60, 50) };
+            let out = if k == 0 { -dir } else { dir };
+            shapes.push(Shape::line_segment([base, tip], Stroke::new(if hot { 4.0_f32 } else { 3.0 }, col)));
+            let side = vec2(-out.y, out.x) * 7.0;
+            shapes.push(Shape::convex_polygon(vec![tip + out * 12.0, tip + side, tip - side], col, Stroke::NONE));
+            shapes.push(Shape::circle_filled(base, if hot { 7.0 } else { 6.0 }, Color32::WHITE));
+            shapes.push(Shape::circle_filled(base, if hot { 5.5 } else { 4.5 }, Color32::from_rgb(40, 90, 230)));
+        }
+        if self.grab.is_some() || hover.is_some_and(|h| grips.iter().chain([&a, &b]).any(|g| (*g - h).length() < 14.0)) {
+            let m = &self.members[i];
+            let mid = a + (b - a) * 0.5 - vec2(0.0, 18.0);
+            let txt = format!("{:.3} m", m.length);
+            let galley = paint.layout_no_wrap(txt, bold(13.5), Color32::WHITE);
+            let back = Rect::from_center_size(mid, galley.size() + vec2(14.0, 8.0));
+            shapes.push(Shape::rect_filled(back, 5.0, Color32::from_black_alpha(190)));
+            shapes.push(Shape::galley(back.center() - galley.size() / 2.0, galley, Color32::WHITE));
+        }
+        self.arrows = shapes;
+        self.grab.is_some()
     }
 
     /// The elements as shaded triangles for the 3D view.
@@ -145,6 +313,7 @@ impl Modeller {
                 match m.role {
                     Role::Pipe => PIPE,
                     Role::Wall => WALL,
+                    Role::Slab => SLAB,
                     _ => STEEL,
                 }
             };
@@ -154,7 +323,7 @@ impl Modeller {
             let o = m.item.sec.outline();
             let at = |q: [f64; 2], t: f64| s + x * q[0] + y * q[1] + a * t;
             let mut put = |p: Vector3<f64>, n: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], rgba: [rgb[0], rgb[1], rgb[2], 255] });
-            let round = matches!(m.item.sec, Section::Circle { .. });
+            let round = m.item.sec.round();
             for k in 0..o.len() {
                 let (q0, q1) = (o[k], o[(k + 1) % o.len()]);
                 // a pipe is smooth: each corner keeps its own radial normal
@@ -204,9 +373,12 @@ impl Modeller {
         ui.label(RichText::new(tr!("Elementul ales se aliniază pe norul de puncte și se întinde pe lungimea lui.", "The chosen element is lined up on the point cloud and stretched along its length.")).size(12.0).color(p.dim));
 
         Self::step(ui, p, "1", tr!("Catalog", "Catalogue"));
-        let families: Vec<(Family, &str)> = [Family::Pipe].into_iter().chain(Family::STEEL).chain([Family::Wall]).map(|f| (f, f.name())).collect();
+        let families: Vec<(Family, &str)> = Family::all().into_iter().map(|f| (f, f.name())).collect();
         if Self::choice(ui, p, &mut self.family, &families) {
             self.size = None;
+        }
+        if self.family == Family::Slab {
+            ui.label(RichText::new(tr!("Dă clic pe pardoseală: nivelul și conturul plăcii se iau din scanare. Alege grosimea mai jos (Auto = 20 cm).", "Click on the floor: the level and outline of the slab come from the scan. Pick the thickness below (Auto = 20 cm).")).size(12.0).color(p.dim));
         }
         if self.family == Family::Wall {
             ui.label(RichText::new(tr!("Grosimea se citește din cele două fețe scanate și se rotunjește la catalog (10–60 cm). Dă clic pe o față a peretelui.", "The thickness is read from the two scanned faces and rounded to the catalogue (10–60 cm). Click on a face of the wall.")).size(12.0).color(p.dim));
@@ -245,6 +417,22 @@ impl Modeller {
             });
         }
 
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 6.0) / 2.0;
+            if ui.add_sized([w, 28.0], egui::Button::new(format!("{}  {}", icon::FILE_ARROW_DOWN, tr!("Importă", "Import")))).on_hover_text(tr!("Adaugă familii din Excel: salvează foaia ca CSV cu coloanele family;name;shape;a;b;c;d (mm). Exportă catalogul ca să vezi un exemplu.", "Add families from Excel: save the sheet as CSV with the columns family;name;shape;a;b;c;d (mm). Export the catalogue to see an example.")).clicked() {
+                self.import();
+            }
+            if ui.add_sized([w, 28.0], egui::Button::new(format!("{}  {}", icon::FILE_ARROW_UP, tr!("Exportă", "Export")))).on_hover_text(tr!("Salvează tot catalogul ca CSV pentru Excel, ca model pentru familiile tale.", "Save the whole catalogue as CSV for Excel, as a model for your own families.")).clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("pointloom-catalog.csv").save_file() {
+                    self.said = match std::fs::write(&path, catalog::to_csv(&Family::all())) {
+                        Ok(()) => tr!(format!("Catalog salvat: {}", path.display()), format!("Catalogue saved: {}", path.display())),
+                        Err(e) => e.to_string(),
+                    };
+                }
+            }
+        });
+
         Self::step(ui, p, "2", tr!("Direcția elementului", "Element direction"));
         Self::choice(ui, p, &mut self.dir, &[(Dir::Auto, "Auto"), (Dir::X, "X"), (Dir::Y, "Y"), (Dir::Z, tr!("Z · vertical", "Z · vertical"))]);
         ui.label(RichText::new(tr!("Auto: direcția se citește din forma punctelor din jurul clicului.", "Auto: the direction is read from the shape of the points around the click.")).size(12.0).color(p.dim));
@@ -260,6 +448,7 @@ impl Modeller {
 
         Self::step(ui, p, "3", tr!("Clic pe element în 3D", "Click the element in 3D"));
         ui.label(RichText::new(tr!("Dă clic pe suprafața țevii sau a profilului. Rotești cu clic-tras, muți cu clic dreapta.", "Click on the surface of the pipe or section. Drag to rotate, right-drag to pan.")).size(12.0).color(p.dim));
+        ui.label(RichText::new(tr!("Clic pe un element modelat îl selectează. Trage săgețile roșii de la capete ca să-l lungești sau scurtezi. Delete îl șterge, Ctrl+Z anulează.", "A click on a modelled element selects it. Drag the red arrows at its ends to lengthen or shorten it. Delete removes it, Ctrl+Z undoes.")).size(12.0).color(p.dim));
         if !self.said.is_empty() {
             ui.add_space(6.0);
             egui::Frame::none().fill(p.field).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
@@ -267,6 +456,29 @@ impl Modeller {
                 ui.label(RichText::new(&self.said).size(12.5).color(p.accent));
             });
         }
+    }
+
+    /// Reads a catalogue file chosen by the user and keeps a copy for the next start.
+    fn import(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv", "txt"]).pick_file() else { return };
+        let text = match std::fs::read(&path) {
+            // Excel saves CSV in the Windows code page when not asked for UTF-8: keep what reads
+            Ok(b) => String::from_utf8(b.clone()).unwrap_or_else(|_| b.iter().map(|&c| c as char).collect()),
+            Err(e) => {
+                self.said = e.to_string();
+                return;
+            }
+        };
+        self.said = match catalog::import(&text) {
+            Ok(got) => {
+                if let (Some(dir), Some(name)) = (catalog::saved_dir(), path.file_name()) {
+                    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(name), &text));
+                }
+                let list: Vec<String> = got.iter().map(|(f, n)| format!("{f} ({n})")).collect();
+                tr!(format!("Adăugat în catalog: {}", list.join(", ")), format!("Added to the catalogue: {}", list.join(", ")))
+            }
+            Err(e) => e,
+        };
     }
 
     /// The right panel: the list of elements and the sheet of the selected one.
@@ -288,6 +500,7 @@ impl Modeller {
                 let rgb = match m.role {
                     Role::Pipe => PIPE,
                     Role::Wall => WALL,
+                    Role::Slab => SLAB,
                     _ => STEEL,
                 };
                 ui.painter().circle_filled(rect.left_center() + vec2(10.0, 0.0), 4.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
@@ -304,9 +517,7 @@ impl Modeller {
             }
         });
         if let Some(i) = drop {
-            self.members.remove(i);
-            self.selected = None;
-            self.inset = None;
+            self.delete(i);
         }
         let Some(m) = self.selected.and_then(|i| self.members.get_mut(i)) else { return };
         ui.add_space(10.0);
@@ -320,11 +531,12 @@ impl Modeller {
                 Role::Beam => tr!("Grindă", "Beam"),
                 Role::Column => tr!("Stâlp", "Column"),
                 Role::Wall => tr!("Perete", "Wall"),
+                Role::Slab => tr!("Placă", "Slab"),
             });
             ui.end_row();
             ui.label(dim(tr!("Profil", "Section")));
             // another size of the same family, centred where the fitted one was
-            let family = [Family::Pipe, Family::Ipe, Family::Hea, Family::Heb, Family::Upn, Family::Angle, Family::Wall].into_iter().find(|f| f.items().iter().any(|i| i.name == m.item.name));
+            let family = Family::ALL.into_iter().find(|f| f.items().iter().any(|i| i.name == m.item.name));
             match family {
                 Some(f) => {
                     let mut pick = m.item.name.clone();
@@ -334,7 +546,11 @@ impl Modeller {
                         }
                     });
                     if pick != m.item.name {
-                        if let Some(it) = f.items().into_iter().find(|i| i.name == pick) {
+                        if let Some(mut it) = f.items().into_iter().find(|i| i.name == pick) {
+                            // a wall or slab keeps its own width; only the thickness comes from the catalogue
+                            if let (Section::Rect { w, .. }, Section::Rect { h, .. }) = (m.item.sec, it.sec) {
+                                it.sec = Section::Rect { w, h };
+                            }
                             m.item = it;
                         }
                     }
@@ -372,10 +588,25 @@ impl Modeller {
             ui.label(format!("{:.2}, {:.2}, {:.2}", m.axis[0], m.axis[1], m.axis[2]));
             ui.end_row();
         });
+        ui.add_space(8.0);
+        let mut gone = false;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 6.0) / 2.0;
+            if ui.add_sized([w, 30.0], egui::Button::new(RichText::new(format!("{}  {}", icon::TRASH, tr!("Șterge", "Delete"))).color(p.bad))).on_hover_text("Delete").clicked() {
+                gone = true;
+            }
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(format!("{}  {}", icon::ARROW_COUNTER_CLOCKWISE, tr!("Anulează", "Undo"))).min_size(vec2(w, 30.0))).on_hover_text("Ctrl+Z").clicked() {
+                self.back();
+            }
+        });
+        if let (true, Some(i)) = (gone, self.selected) {
+            self.delete(i);
+        }
     }
 
     /// The section of the scan at the selected element, drawn in a box in the corner of the 3D view.
     pub fn ui_inset(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette, cloud: &Cloud) {
+        ui.painter_at(view).extend(std::mem::take(&mut self.arrows));
         let Some(i) = self.selected.filter(|&i| i < self.members.len()) else { return };
         let m = &self.members[i];
         if self.inset.as_ref().map(|s| s.0) != Some(i) {
