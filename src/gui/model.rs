@@ -125,8 +125,9 @@ impl Modeller {
         let (o, u, v, n) = (f(pl.origin), f(pl.u), f(pl.v), f(pl.n));
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         cloud
-            .points
-            .par_iter()
+            .near_plane(o, n, half as f32)
+            .into_par_iter()
+            .flat_map_iter(|c| c.iter())
             .filter(|p| self.inside(&p.pos))
             .filter_map(|p| {
                 let d = [p.pos[0] - o[0], p.pos[1] - o[1], p.pos[2] - o[2]];
@@ -160,7 +161,8 @@ impl Modeller {
             (Dir::Y, _) => [0.0, 1.0, 0.0],
             (Dir::Z, _) | (Dir::Auto, Family::Wall) => [0.0, 0.0, 1.0],
             (Dir::Auto, _) => {
-                let near: Vec<[f64; 3]> = cloud.points.iter().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (0..3).all(|k| (p[k] - at[k]).abs() < 0.6)).collect();
+                let (lo, hi) = (at.map(|c| c as f32 - 0.61), at.map(|c| c as f32 + 0.61));
+                let near: Vec<[f64; 3]> = cloud.near_box(lo, hi).into_iter().flatten().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (0..3).all(|k| (p[k] - at[k]).abs() < 0.6)).collect();
                 match fit::axis_at(&near, at) {
                     Some(a) => a,
                     None => {
@@ -207,7 +209,7 @@ impl Modeller {
 
     /// A floor slab under the click: its top on the scanned floor, its outline where the floor has points.
     fn place_slab(&mut self, cloud: &Cloud, at: [f64; 3], tol: f64) {
-        let near: Vec<[f64; 3]> = cloud.points.iter().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (p[2] - at[2]).abs() < 0.1).collect();
+        let near: Vec<[f64; 3]> = cloud.near_box([f32::MIN, f32::MIN, at[2] as f32 - 0.11], [f32::MAX, f32::MAX, at[2] as f32 + 0.11]).into_iter().flatten().filter(|p| self.inside(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (p[2] - at[2]).abs() < 0.1).collect();
         let Some((c, dir, len, wid, share)) = fit::slab(&near, at, tol) else {
             self.said = tr!("Nu găsesc o suprafață orizontală acolo. Dă clic pe pardoseală sau pe fața de sus a plăcii.", "No level surface there. Click on the floor or the top of the slab.").into();
             return;

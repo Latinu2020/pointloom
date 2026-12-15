@@ -56,8 +56,9 @@ pub fn slice(cloud: &Cloud, pl: &Plane, half: f64) -> Vec<[f32; 2]> {
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let half = half as f32;
     cloud
-        .points
-        .par_iter()
+        .near_plane(o, n, half)
+        .into_par_iter()
+        .flat_map_iter(|c| c.iter())
         .filter_map(|p| {
             let d = [p.pos[0] - o[0], p.pos[1] - o[1], p.pos[2] - o[2]];
             (dot(d, n).abs() <= half).then(|| [dot(d, u), dot(d, v)])

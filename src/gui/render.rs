@@ -1,5 +1,6 @@
 //! The 3D view, drawn by the graphics card: every point and every triangle, with a depth buffer. The scene goes
 //! into a texture twice the size of the view (smooth edges), then eye-dome lighting gives it depth.
+use crate::processing::cloud::Cell;
 use crate::processing::{Cloud, Mesh};
 use eframe::egui_glow::Painter;
 use eframe::glow::{self, HasContext};
@@ -61,6 +62,47 @@ impl Camera {
             (Perspective3::new(aspect, FOV, near, far).to_homogeneous() * view, near, far)
         }
     }
+}
+
+/// The most points drawn in a frame: more than a graphics card draws smoothly, and past what a screen can show.
+const BUDGET: f32 = 12.0e6;
+
+/// What to draw of each cell in view: (first point, how many). Cells outside the view, the section box or the height cut
+/// are left out; far ones, which fill few pixels, get only a sample of their points (the first ones: the cell is in
+/// random order). `height` is the picture's height in pixels, which sets how many points fill a given size.
+fn visible(cells: &[Cell], m: &Matrix4<f32>, height: f32, s: &Scene) -> Vec<(i32, i32)> {
+    let row = |i: usize| [m[(i, 0)], m[(i, 1)], m[(i, 2)], m[(i, 3)]];
+    let [r0, r1, r2, r3] = [row(0), row(1), row(2), row(3)];
+    let plus = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let minus = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    let planes = [plus(r3, r0), minus(r3, r0), plus(r3, r1), minus(r3, r1), plus(r3, r2), minus(r3, r2)];
+    let len = |p: [f32; 4]| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+    let norms = planes.map(len);
+    // pixels per metre at a distance of one (perspective) or everywhere (orthographic)
+    let per_m = height * 0.5 * len(r0).max(len(r1));
+    let dot = |p: [f32; 4], c: [f32; 3]| p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3];
+    // the pixels one drawn point covers; points land at random, so three times as many close the gaps between them
+    let one = (s.point_size * 2.0).max(1.0).powi(2) / 3.0;
+    let mut out: Vec<(i32, f32)> = Vec::new();
+    let mut total = 0.0;
+    for c in cells {
+        if (0..3).any(|k| c.hi[k] < s.clip[0][k] || c.lo[k] > s.clip[1][k]) || c.hi[2] < s.cut[0] || c.lo[2] > s.cut[1] {
+            continue;
+        }
+        let ctr = [0, 1, 2].map(|k| (c.lo[k] + c.hi[k]) * 0.5);
+        let rad = (0..3).map(|k| ((c.hi[k] - c.lo[k]) * 0.5).powi(2)).sum::<f32>().sqrt();
+        if planes.iter().zip(norms).any(|(p, n)| dot(*p, ctr) < -rad * n) {
+            continue;
+        }
+        let w = dot(r3, ctr);
+        let px = if w > rad { rad * per_m / w } else { 1.0e4 };
+        let want = std::f32::consts::PI * px * px / one;
+        let n = (c.len as f32 * (want / c.len as f32).min(1.0) * s.share).ceil();
+        total += n;
+        out.push((c.start as i32, n));
+    }
+    let k = (BUDGET / total.max(1.0)).min(1.0);
+    out.into_iter().map(|(first, n)| (first, (n * k).ceil() as i32)).collect()
 }
 
 /// What to draw in this frame.
@@ -172,6 +214,8 @@ pub struct Renderer {
     new_grid: Option<Vec<[f32; 3]>>,
     new_solids: Option<Vec<Solid>>,
     points: usize,
+    /// the cloud's spatial index, to draw only what is in view and thin out what is far
+    cells: Vec<Cell>,
     solid_vertices: usize,
     indices: usize,
     lines: usize,
@@ -290,7 +334,13 @@ impl Renderer {
             if s.points {
                 gl.uniform_1_i32(kind.as_ref(), 0);
                 gl.bind_vertex_array(Some(b.cloud.0));
-                gl.draw_arrays(glow::POINTS, 0, (self.points as f32 * s.share) as i32);
+                if self.cells.is_empty() {
+                    gl.draw_arrays(glow::POINTS, 0, (self.points as f32 * s.share) as i32);
+                } else {
+                    for (first, count) in visible(&self.cells, &m, b.size[1] as f32, s) {
+                        gl.draw_arrays(glow::POINTS, first, count);
+                    }
+                }
             }
             if s.mesh && self.indices > 0 {
                 gl.bind_vertex_array(Some(b.mesh.0));
@@ -358,6 +408,7 @@ impl Renderer {
         if let Some(c) = self.new_cloud.take() {
             fill(glow::ARRAY_BUFFER, b.cloud.1, bytes(&c.points));
             self.points = c.points.len();
+            self.cells = c.cells.clone();
         }
         if let Some(v) = self.new_solids.take() {
             fill(glow::ARRAY_BUFFER, b.solids.1, bytes(&v));

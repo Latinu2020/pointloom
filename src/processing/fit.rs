@@ -699,7 +699,10 @@ pub fn extent(cloud: &Cloud, pl: &Plane, sec: &Section, centre: P2, angle: f64, 
     let reach = 0.6 * sec.diag() + tol;
     let (o, u, v, n) = ([pl.origin.x, pl.origin.y, pl.origin.z], [pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z], [pl.n.x, pl.n.y, pl.n.z]);
     let mut hits: std::collections::HashMap<i64, u32> = Default::default();
-    for p in cloud.points.iter().filter(|p| keep(&p.pos)) {
+    // only the cells around the line the section runs along
+    let line = add(o, add(mul(u, centre[0]), mul(v, centre[1])));
+    let cells = cloud.near_line(line.map(|c| c as f32), n.map(|c| c as f32), (reach * 1.5) as f32);
+    for p in cells.into_iter().flatten().filter(|p| keep(&p.pos)) {
         let d = sub(p.pos.map(|c| c as f64), o);
         let q = [dot(d, u) - centre[0], dot(d, v) - centre[1]];
         if q[0].abs() > reach || q[1].abs() > reach {

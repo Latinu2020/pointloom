@@ -66,6 +66,7 @@ pub struct App {
     renderer: Arc<Mutex<Renderer>>,
     /// tests: POINTLOOM_SHOT=<file.ppm> saves a picture of the window when it is idle, then closes it
     shot: Option<(PathBuf, u32)>,
+    _all: bool,
 }
 
 impl App {
@@ -118,6 +119,8 @@ impl App {
             core: [[-5.0; 3], [5.0; 3]],
             renderer: Default::default(),
             shot: std::env::var_os("POINTLOOM_SHOT").map(|p| (p.into(), 0)),
+            // tests: POINTLOOM_ALL=1 loads every point
+            _all: std::env::var_os("POINTLOOM_ALL").map(|_| crate::processing::cloud::MAX_POINTS.store(u64::MAX, Ordering::Relaxed)).is_some(),
         };
         app.set_theme(&cc.egui_ctx);
         app.add(files);
@@ -895,10 +898,23 @@ impl App {
         let c = self.cloud.as_ref()?;
         let s = &self.scene;
         let (m, _, _) = s.cam.matrix(rect.width() / rect.height().max(1.0), s.min, s.max);
-        let n = (c.points.len() as f32 * s.share) as usize;
         let clip = s.clip;
-        c.points[..n]
-            .par_iter()
+        // only the cells whose box can be within 6 px of the cursor; of each, the share of its points that is drawn
+        let rows = [0, 1].map(|r| (0..3).map(|k| m[(r, k)].powi(2)).sum::<f32>().sqrt());
+        let scale = rect.width().max(rect.height()) * 0.5 * rows[0].max(rows[1]);
+        let near = |lo: &[f32; 3], hi: &[f32; 3]| {
+            let ctr = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
+            let rad = (0..3).map(|k| ((hi[k] - lo[k]) * 0.5).powi(2)).sum::<f32>().sqrt();
+            let q = m * nalgebra::Vector4::new(ctr[0], ctr[1], ctr[2], 1.0);
+            if q.w <= rad.max(1e-3) {
+                return true;
+            }
+            let (x, y) = (rect.left() + (q.x / q.w + 1.0) * 0.5 * rect.width(), rect.top() + (1.0 - q.y / q.w) * 0.5 * rect.height());
+            ((x - at.x).powi(2) + (y - at.y).powi(2)).sqrt() <= rad * scale / q.w + 6.0
+        };
+        c.chunks(near)
+            .into_par_iter()
+            .flat_map_iter(|ch| ch[..((ch.len() as f32 * s.share).ceil() as usize).min(ch.len())].iter())
             .filter(|p| p.pos[2] >= s.cut[0] && p.pos[2] <= s.cut[1] && (0..3).all(|k| p.pos[k] >= clip[0][k] && p.pos[k] <= clip[1][k]))
             .filter_map(|p| {
                 let q = m * nalgebra::Vector4::new(p.pos[0], p.pos[1], p.pos[2], 1.0);

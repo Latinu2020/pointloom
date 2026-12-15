@@ -477,6 +477,8 @@ pub fn detect(cloud: &Cloud, quality: Quality, cancel: &AtomicBool, say: &dyn Fn
         min: cloud.min,
         max: cloud.max,
         core: cloud.core,
+        // reordering is not allowed here: `owner` follows the order of these points
+        cells: Vec::new(),
     };
     let mut d = Detection { origin: cloud.origin, objects, cloud: Arc::new(cloud), owner, spacing: s };
     d.recolor();

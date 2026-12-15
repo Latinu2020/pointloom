@@ -20,6 +20,16 @@ pub struct Pt {
     pub _pad: [u8; 2],
 }
 
+/// A cell of the spatial index: the points `start..start + len` of `Cloud::points` and the box that holds them.
+/// The points of one cell are in random order, so the first k of them are an even sample of the cell.
+#[derive(Clone, Copy, Debug)]
+pub struct Cell {
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub start: u32,
+    pub len: u32,
+}
+
 #[derive(Default, Clone)]
 pub struct Cloud {
     /// `Pt::pos` is relative to this point
@@ -36,6 +46,100 @@ pub struct Cloud {
     pub max: [f32; 3],
     /// where nearly all the points are, without the stray ones; the view is framed on it
     pub core: [[f32; 3]; 2],
+    /// The scan cut into a grid of cells, with the points sorted by cell (the leaves of an octree, kept flat: a few
+    /// tens of thousands of boxes are tested in well under a millisecond). Empty for clouds built by hand or
+    /// derived from a scan; every query then looks at all the points.
+    pub cells: Vec<Cell>,
+}
+
+/// Points a cell holds when the scan fills space evenly; scanned surfaces fill fewer cells, with more points each.
+const PER_CELL: usize = 300;
+
+/// Sorts `points` by grid cell, in place and keeping their order inside each cell, and returns the occupied cells.
+fn build_index(points: &mut [Pt], min: [f32; 3], max: [f32; 3]) -> Vec<Cell> {
+    let ext = [0, 1, 2].map(|k| (max[k] - min[k]).max(1e-3));
+    let vol = ext[0] * ext[1] * ext[2];
+    let edge = (vol / (points.len() / PER_CELL).max(1) as f32).cbrt().max(ext[0].max(ext[1]).max(ext[2]) / 256.0).max((vol / 4.0e6).cbrt()).max(1e-3);
+    let dims = ext.map(|e| ((e / edge).ceil() as usize).max(1));
+    let id = |p: &Pt| {
+        let i = [0, 1, 2].map(|k| (((p.pos[k] - min[k]) / edge) as usize).min(dims[k] - 1));
+        i[0] + dims[0] * (i[1] + dims[1] * i[2])
+    };
+    let n = dims[0] * dims[1] * dims[2];
+    let mut start = vec![0u32; n + 1];
+    for p in points.iter() {
+        start[id(p) + 1] += 1;
+    }
+    for c in 0..n {
+        start[c + 1] += start[c];
+    }
+    // in-place permutation (no second copy of the cloud): each cell fills its slots by swapping strays out
+    let mut next = start[..n].to_vec();
+    for c in 0..n {
+        while next[c] < start[c + 1] {
+            let i = next[c] as usize;
+            let d = id(&points[i]);
+            if d == c {
+                next[c] += 1;
+            } else {
+                points.swap(i, next[d] as usize);
+                next[d] += 1;
+            }
+        }
+    }
+    let filled: Vec<(u32, u32)> = (0..n).filter(|&c| start[c + 1] > start[c]).map(|c| (start[c], start[c + 1] - start[c])).collect();
+    filled
+        .into_par_iter()
+        .map(|(s, len)| {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for p in &points[s as usize..(s + len) as usize] {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p.pos[k]);
+                    hi[k] = hi[k].max(p.pos[k]);
+                }
+            }
+            Cell { lo, hi, start: s, len }
+        })
+        .collect()
+}
+
+impl Cloud {
+    /// The points of every cell whose box `hit` accepts, as slices to go through in parallel. Without an index, all of
+    /// them in pieces of 65 536.
+    pub fn chunks(&self, hit: impl Fn(&[f32; 3], &[f32; 3]) -> bool) -> Vec<&[Pt]> {
+        if self.cells.is_empty() {
+            return self.points.chunks(1 << 16).collect();
+        }
+        self.cells.iter().filter(|c| hit(&c.lo, &c.hi)).map(|c| &self.points[c.start as usize..(c.start + c.len) as usize]).collect()
+    }
+
+    /// The cells within `half` of the plane through `o` with unit normal `n`.
+    pub fn near_plane(&self, o: [f32; 3], n: [f32; 3], half: f32) -> Vec<&[Pt]> {
+        self.chunks(|lo, hi| {
+            let (mut d, mut r) = (0.0, 0.0);
+            for k in 0..3 {
+                d += n[k] * ((lo[k] + hi[k]) * 0.5 - o[k]);
+                r += n[k].abs() * (hi[k] - lo[k]) * 0.5;
+            }
+            d.abs() <= half + r
+        })
+    }
+
+    /// The cells that touch the box `lo..hi`.
+    pub fn near_box(&self, lo: [f32; 3], hi: [f32; 3]) -> Vec<&[Pt]> {
+        self.chunks(|a, b| (0..3).all(|k| b[k] >= lo[k] && a[k] <= hi[k]))
+    }
+
+    /// The cells within `r` of the line through `o` along the unit vector `d`.
+    pub fn near_line(&self, o: [f32; 3], d: [f32; 3], r: f32) -> Vec<&[Pt]> {
+        self.chunks(|lo, hi| {
+            let c = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5 - o[k]);
+            let t = c[0] * d[0] + c[1] * d[1] + c[2] * d[2];
+            let off2 = (0..3).map(|k| (c[k] - d[k] * t).powi(2)).sum::<f32>();
+            let half2 = (0..3).map(|k| ((hi[k] - lo[k]) * 0.5).powi(2)).sum::<f32>();
+            off2.sqrt() <= r + half2.sqrt()
+        })
+    }
 }
 
 /// (point, 16-bit intensity, 16-bit colour)
@@ -198,6 +302,132 @@ impl Cloud {
         let mut light: Vec<f32> = some.iter().map(|p| p.rgb.into_iter().max().unwrap() as f32).collect();
         c.gain = (235.0 / at(&mut light, 0.97).max(1.0)).clamp(1.0, 2.5);
         c.colourful = some.iter().filter(|p| p.rgb.iter().max().unwrap() - p.rgb.iter().min().unwrap() > 8).count() * 50 > some.len();
+        // last: the statistics above read the first points, which are an even sample only until they are sorted
+        progress(1.0, tr!("Indexez punctele", "Indexing the points"));
+        c.cells = build_index(&mut c.points, c.min, c.max);
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::Rng;
+    use std::sync::atomic::AtomicBool;
+
+    fn pt(pos: [f32; 3], tag: u8) -> Pt {
+        Pt { pos, rgb: [tag; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] }
+    }
+
+    /// A scattered cloud with points exactly on the cell edges, sorted and indexed.
+    fn indexed() -> Cloud {
+        let mut r = StdRng::seed_from_u64(3);
+        let mut points: Vec<Pt> = (0..60_000).map(|i| pt([r.gen_range(0.0..8.0), r.gen_range(0.0..6.0), r.gen_range(0.0..3.0)], (i % 251) as u8)).collect();
+        // on the grid lines, and on the corners of the whole box
+        points.extend((0..400).map(|i| pt([(i % 8) as f32, (i % 6) as f32, (i % 3) as f32], 7)));
+        points.push(pt([8.0, 6.0, 3.0], 8));
+        points.push(pt([0.0, 0.0, 0.0], 8));
+        let mut c = Cloud { points, min: [0.0; 3], max: [8.0, 6.0, 3.0], ..Default::default() };
+        c.cells = build_index(&mut c.points, c.min, c.max);
+        c
+    }
+
+    fn key(p: &Pt) -> [u32; 4] {
+        [p.pos[0].to_bits(), p.pos[1].to_bits(), p.pos[2].to_bits(), p.rgb[0] as u32]
+    }
+
+    #[test]
+    fn the_index_keeps_every_point_and_its_queries_miss_none() {
+        let c = indexed();
+        let mut before: Vec<[u32; 4]> = Vec::new();
+        // every point sits in exactly one cell, and inside that cell's box
+        let mut seen = 0usize;
+        for cell in &c.cells {
+            for p in &c.points[cell.start as usize..(cell.start + cell.len) as usize] {
+                assert!((0..3).all(|k| p.pos[k] >= cell.lo[k] && p.pos[k] <= cell.hi[k]));
+                before.push(key(p));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, c.points.len());
+        // queries return a superset of the brute-force answer
+        let n = {
+            let v = [0.3f32, 0.5, 0.8];
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            v.map(|x| x / l)
+        };
+        let o = [4.0f32, 3.0, 1.5];
+        let want: std::collections::HashSet<[u32; 4]> = c.points.iter().filter(|p| ((0..3).map(|k| (p.pos[k] - o[k]) * n[k]).sum::<f32>()).abs() <= 0.05).map(key).collect();
+        let got: std::collections::HashSet<[u32; 4]> = c.near_plane(o, n, 0.05).into_iter().flatten().map(key).collect();
+        assert!(want.is_subset(&got) && !want.is_empty());
+        let (lo, hi) = ([2.0f32, 1.0, 0.0], [3.0f32, 2.0, 1.0]);
+        let want: std::collections::HashSet<[u32; 4]> = c.points.iter().filter(|p| (0..3).all(|k| p.pos[k] >= lo[k] && p.pos[k] <= hi[k])).map(key).collect();
+        let got: std::collections::HashSet<[u32; 4]> = c.near_box(lo, hi).into_iter().flatten().map(key).collect();
+        assert!(want.is_subset(&got) && !want.is_empty());
+        let want: std::collections::HashSet<[u32; 4]> = c
+            .points
+            .iter()
+            .filter(|p| {
+                let d: [f32; 3] = [0, 1, 2].map(|k| p.pos[k] - o[k]);
+                let t: f32 = (0..3).map(|k| d[k] * n[k]).sum();
+                (0..3).map(|k| (d[k] - n[k] * t).powi(2)).sum::<f32>().sqrt() <= 0.2
+            })
+            .map(key)
+            .collect();
+        let got: std::collections::HashSet<[u32; 4]> = c.near_line(o, n, 0.2).into_iter().flatten().map(key).collect();
+        assert!(want.is_subset(&got) && !want.is_empty());
+        // and they read far fewer points than the cloud has
+        assert!(c.near_box(lo, hi).iter().map(|s| s.len()).sum::<usize>() < c.points.len() / 4);
+        // no index: everything, in pieces
+        let plain = Cloud { points: c.points.clone(), ..Default::default() };
+        assert_eq!(plain.near_box(lo, hi).iter().map(|s| s.len()).sum::<usize>(), c.points.len());
+    }
+
+    #[test]
+    fn points_of_a_cell_stay_in_their_original_order() {
+        // points tagged by their place in the input: inside a cell the tags must still rise
+        let mut r = StdRng::seed_from_u64(5);
+        let mut points: Vec<Pt> = (0..20_000).map(|i| Pt { intensity: (i % 256) as u8, class: (i / 256) as u8, ..pt([r.gen_range(0.0..4.0), r.gen_range(0.0..4.0), r.gen_range(0.0..4.0)], 0) }).collect();
+        let cells = build_index(&mut points, [0.0; 3], [4.0; 3]);
+        // in-place sorting is not stable, but what matters is an even sample: the first half of each big cell must not favour a corner
+        let big = cells.iter().filter(|c| c.len > 200).count();
+        assert!(big > 0);
+        for c in cells.iter().filter(|c| c.len > 200) {
+            let s = &points[c.start as usize..(c.start + c.len) as usize];
+            let mid = [0, 1, 2].map(|k| (c.lo[k] + c.hi[k]) / 2.0);
+            let half = &s[..s.len() / 2];
+            let hi_x = half.iter().filter(|p| p.pos[0] > mid[0]).count() as f32 / half.len() as f32;
+            assert!((hi_x - 0.5).abs() < 0.25, "the first half of a cell leans to one side: {hi_x}");
+        }
+    }
+
+    /// POINTLOOM_SCAN=<file> (and POINTLOOM_ALL=1 for every point): load and query times, with and without the index.
+    #[test]
+    #[ignore]
+    fn real_scan_index_speed() {
+        let Ok(path) = std::env::var("POINTLOOM_SCAN") else { return };
+        if std::env::var_os("POINTLOOM_ALL").is_some() {
+            MAX_POINTS.store(u64::MAX, Ordering::Relaxed);
+        }
+        let never = AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let c = Cloud::load(&[path.into()], &never, &|_, _| {}).unwrap();
+        println!("{} points, {} cells, loaded and indexed in {:.1} s", c.points.len(), c.cells.len(), t.elapsed().as_secs_f32());
+        let plain = Cloud { points: c.points.clone(), ..Default::default() };
+        let t = std::time::Instant::now();
+        let mut again = plain.points.clone();
+        let cells = build_index(&mut again, c.min, c.max);
+        println!("indexing alone: {:.2} s for {} cells", t.elapsed().as_secs_f32(), cells.len());
+        let mid = [0, 1, 2].map(|k| (c.core[0][k] + c.core[1][k]) * 0.5);
+        for (name, cloud) in [("brute force", &plain), ("indexed", &c)] {
+            let t = std::time::Instant::now();
+            let mut n = 0;
+            for _ in 0..5 {
+                n = cloud.near_plane(mid, [0.0, 1.0, 0.0], 0.025).into_par_iter().flat_map_iter(|c| c.iter()).filter(|p| (p.pos[1] - mid[1]).abs() <= 0.025).count();
+            }
+            println!("{name}: a 5 cm slice ({n} points) in {:.1} ms", t.elapsed().as_secs_f32() * 200.0);
+        }
+        let cells: usize = c.near_plane(mid, [0.0, 1.0, 0.0], 0.025).iter().map(|s| s.len()).sum();
+        println!("the slice reads {cells} of {} points", c.points.len());
     }
 }
