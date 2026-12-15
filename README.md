@@ -28,7 +28,7 @@ Take `Pointloom-<version>-windows-x64.zip` from the [latest release](https://git
 | **Contours** | A plan section at a height you choose, a vertical façade section in a direction you choose, or terrain contour lines at an interval you choose. |
 | **Verification** | The contour is drawn over the points of its slice and reports the share of points within 3 cm and the mean deviation. A measure tool gives distances between two clicks. |
 | **DXF** | Metres, world coordinates, 3D polylines and 3D faces on named layers (below). |
-| **Modelling** | Fits catalogue elements (pipes DN, IPE, IPN, HEA, HEB, HEM, UPN, UPE, angles, hollow sections, walls, slabs) onto the scan by a click, or takes every pipe, steel profile and floor slab automatically. Elbows and tees, section box, end coordinates, split, review by coverage, project save with autosave, IFC export. |
+| **Modelling** | Fits catalogue elements (pipes DN, IPE, IPN, HEA, HEB, HEM, UPN, UPE, angles, hollow sections, walls, slabs) onto the scan by a click, or takes every pipe, steel profile and floor slab automatically, in one chain, without duplicates. Elbows and tees, section box, window selection (Shift + drag or the toolbar tool), stepping through the elements with the arrow keys, end coordinates, split, review by coverage, a list of your own catalogues, project save with autosave, IFC export. |
 | **Revit** | Exports the modelled elements as native Revit pipes, fittings, beams, columns, walls and slabs through a Dynamo graph (`pointloom_to_revit.dyn`, Dynamo 3.3 / Revit 2025) and its script. See below. |
 | **Large scans** | Several files at once, scans of tens of millions of points, evenly thinned above 8 million. GPU preview. |
 
@@ -56,7 +56,7 @@ Left mouse rotates, right mouse pans, the wheel zooms, double-click fits everyth
 - Beams and columns use a family type named like the profile (`HEA 140`). If none is loaded, a duplicate of the first structural type is made and sized to the profile, as a rectangle: load the real profile family and run again for the true shape.
 - Positions: the model is in metres from the scan origin. Give `[x, y, z]` to the script's second input, or the text `survey` to place it by the project's shared coordinates.
 - Tees whose branch is not at 90 degrees cannot be made by the Revit API; the pipes are created and the report names the tee to add by hand.
-- Slab thickness is assumed (20 cm) and its outline is the rectangle around the floor seen. The Dynamo graph and script were written against the Revit API documentation and have not been run in Revit by the author: report what the Watch node says.
+- Slab thickness is assumed (20 cm). A slab keeps the outline of the floor seen, including L shapes and openings of half a square metre or more. The script was run in Revit 2025 on a small test file (pipes with elbow and tee, column, beam, wall, slab with a hole); report what the Watch node says on your own projects.
 
 ## Command line
 
