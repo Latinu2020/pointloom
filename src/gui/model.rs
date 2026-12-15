@@ -127,6 +127,36 @@ fn fill(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
     out
 }
 
+/// One simple polygon from an outline and its holes: each hole is joined to the outside by a bridge that crosses no edge.
+fn keyhole(rings: &[Vec<[f64; 2]>]) -> Vec<[f64; 2]> {
+    let ccw = |r: &[[f64; 2]]| r.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum::<f64>() + r[r.len() - 1][0] * r[0][1] - r[0][0] * r[r.len() - 1][1] > 0.0;
+    let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let crosses = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| {
+        let (c1, c2, c3, c4) = (cross(a, b, c), cross(a, b, d), cross(c, d, a), cross(c, d, b));
+        c1 * c2 < -1e-12 && c3 * c4 < -1e-12
+    };
+    let mut poly = rings[0].clone();
+    if !ccw(&poly) {
+        poly.reverse();
+    }
+    for hole in &rings[1..] {
+        let mut hole = hole.clone();
+        if ccw(&hole) {
+            hole.reverse();
+        }
+        let edges: Vec<([f64; 2], [f64; 2])> = rings.iter().flat_map(|r| r.iter().copied().zip(r.iter().copied().cycle().skip(1))).collect();
+        let mut pairs: Vec<(usize, usize)> = (0..poly.len()).flat_map(|o| (0..hole.len()).map(move |h| (o, h))).collect();
+        let d2 = |&(o, h): &(usize, usize)| (poly[o][0] - hole[h][0]).powi(2) + (poly[o][1] - hole[h][1]).powi(2);
+        pairs.sort_by(|a, b| d2(a).total_cmp(&d2(b)));
+        let Some(&(o, h)) = pairs.iter().find(|&&(o, h)| edges.iter().all(|&(c, d)| !crosses(poly[o], hole[h], c, d))) else { continue };
+        let mut merged: Vec<[f64; 2]> = poly[..=o].to_vec();
+        merged.extend(hole[h..].iter().chain(&hole[..=h]));
+        merged.extend(&poly[o..]);
+        poly = merged;
+    }
+    poly
+}
+
 impl Modeller {
     fn inside(&self, p: &[f32; 3]) -> bool {
         self.bounds.map_or(true, |[lo, hi]| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]))
@@ -478,11 +508,11 @@ impl Modeller {
             };
             // a floor with its own outline: a flat polygon, its top face at start + half the thickness
             if let (Role::Slab, Section::Rect { h: thick, .. }) = (m.role, m.item.sec) {
-                if m.outline.len() >= 3 {
+                if m.outline.first().is_some_and(|r| r.len() >= 3) {
                     let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
                     let top = |q: [f64; 2], dz: f64| Vector3::from(m.start) + a * q[0] + x * q[1] + Vector3::new(0.0, 0.0, thick / 2.0 + dz);
                     let mut put = |p: Vector3<f64>, n: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], rgba: [rgb[0], rgb[1], rgb[2], 255] });
-                    let o = &m.outline;
+                    let o = &keyhole(&m.outline);
                     for tri in fill(o) {
                         for k in tri {
                             put(top(o[k], 0.0), Vector3::z());
@@ -491,8 +521,8 @@ impl Modeller {
                             put(top(o[k], -thick), -Vector3::z());
                         }
                     }
-                    for k in 0..o.len() {
-                        let (q0, q1) = (o[k], o[(k + 1) % o.len()]);
+                    // the walls of the slab: round every ring, the outside and the holes
+                    for (q0, q1) in m.outline.iter().flat_map(|ring| ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))) {
                         let n = (a * (q1[0] - q0[0]) + x * (q1[1] - q0[1])).cross(&Vector3::z()).try_normalize(1e-12).unwrap_or(Vector3::z());
                         for (q, dz) in [(q0, 0.0), (q1, -thick), (q1, 0.0), (q0, 0.0), (q0, -thick), (q1, -thick)] {
                             put(top(q, dz), n);
@@ -1153,14 +1183,14 @@ mod tests {
     #[test]
     fn an_l_shaped_slab_is_drawn_as_its_outline() {
         let sec = Section::Rect { w: 4.0, h: 0.2 };
-        let m = Member { role: Role::Slab, item: crate::processing::catalog::Item { name: "Slab".into(), sec }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]] };
+        let m = Member { role: Role::Slab, item: crate::processing::catalog::Item { name: "Slab".into(), sec }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], vec![[0.5, 1.0], [0.5, 1.5], [1.0, 1.5], [1.0, 1.0]]] };
         let md = Modeller { members: vec![m], ..Default::default() };
-        // the solid's volume (signed tetrahedra to the origin) is the L's 14 m2 times 0.2 m
+        // the solid's volume (signed tetrahedra to the origin) is the L's 14 m2 less a 0.25 m2 hole, times 0.2 m
         let v: f64 = md.solids().chunks(3).map(|t| {
             let p = |k: usize| Vector3::new(t[k].pos[0] as f64, t[k].pos[1] as f64, t[k].pos[2] as f64);
             p(0).dot(&p(1).cross(&p(2))) / 6.0
         }).sum();
-        assert!((v.abs() - 14.0 * 0.2).abs() < 1e-3, "{v}");
+        assert!((v.abs() - 13.75 * 0.2).abs() < 1e-3, "{v}");
     }
 
     #[test]

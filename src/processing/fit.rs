@@ -51,8 +51,9 @@ pub struct Member {
     pub length: f64,
     pub rms: f64,
     pub covered: f64,
-    /// a slab's outline in plan, as (along the axis, along xdir) from `start`; empty = the rectangle of its section
-    pub outline: Vec<[f64; 2]>,
+    /// a slab's outline in plan, as (along the axis, along xdir) from `start`: the outer ring, then any holes;
+    /// empty = the rectangle of its section
+    pub outline: Vec<Vec<[f64; 2]>>,
 }
 
 impl Member {
@@ -263,7 +264,7 @@ pub fn axis_at(pts: &[P3], at: P3) -> Option<P3> {
 /// 10 cm cells with points at that level (gaps up to 20 cm are bridged), turned to its main direction.
 /// Gives the middle of the top face, the long direction, the length, the width, the share of it with points and the
 /// outline of the cells in plan (world x, y; simplified to about 12 cm).
-pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64, Vec<[f64; 2]>)> {
+pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64, Vec<Vec<[f64; 2]>>)> {
     let cell = 0.1;
     let band = 2.0 * tol + 0.01;
     let flat: Vec<P3> = pts.iter().copied().filter(|p| (p[2] - at[2]).abs() < band).collect();
@@ -322,12 +323,13 @@ pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64, Vec<
     let centre = [mid[0] + u[0] * cu + v[0] * cv, mid[1] + u[1] * cu + v[1] * cv, z];
     let (len, wid) = (hi[0] - lo[0], hi[1] - lo[1]);
     let share = (m * cell * cell / (len * wid)).min(1.0);
-    let outline = simplify(&cell_outline(&seen, cell), 1.2 * cell);
+    let outline: Vec<Vec<[f64; 2]>> = cell_outline(&seen, cell).iter().map(|r| simplify(r, 1.2 * cell)).filter(|r| r.len() >= 3).collect();
     Some(if len >= wid { (centre, [u[0], u[1], 0.0], len, wid, share, outline) } else { (centre, [v[0], v[1], 0.0], wid, len, share, outline) })
 }
 
-/// The outer boundary of a set of grid cells, counter-clockwise, as corner points (holes are ignored).
-fn cell_outline(cells: &std::collections::HashSet<(i64, i64)>, cell: f64) -> Vec<[f64; 2]> {
+/// The boundaries of a set of grid cells as corner points: the outer one first (counter-clockwise), then the holes of
+/// at least half a square metre (clockwise).
+fn cell_outline(cells: &std::collections::HashSet<(i64, i64)>, cell: f64) -> Vec<Vec<[f64; 2]>> {
     type V = (i64, i64);
     let mut edges: std::collections::HashSet<(V, V)> = Default::default();
     for &(i, j) in cells {
@@ -342,24 +344,31 @@ fn cell_outline(cells: &std::collections::HashSet<(i64, i64)>, cell: f64) -> Vec
     for &(a, b) in &edges {
         from.entry(a).or_default().push(b);
     }
-    let mut best: Vec<V> = Vec::new();
-    let mut best_area = 0.0;
-    while let Some(&s) = from.iter().find(|(_, v)| !v.is_empty()).map(|(k, _)| k) {
-        let mut ring = vec![s];
-        let mut cur = s;
-        while let Some(n) = from.get_mut(&cur).and_then(|v| v.pop()) {
-            if n == s {
-                break;
+    let mut rings: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
+    // sorted, so the same floor always gives the same outline
+    let mut starts: Vec<V> = from.keys().copied().collect();
+    starts.sort();
+    from.values_mut().for_each(|v| v.sort());
+    for s in starts {
+        while from.get(&s).is_some_and(|v| !v.is_empty()) {
+            let mut ring = vec![s];
+            let mut cur = s;
+            while let Some(n) = from.get_mut(&cur).and_then(|v| v.pop()) {
+                if n == s {
+                    break;
+                }
+                ring.push(n);
+                cur = n;
             }
-            ring.push(n);
-            cur = n;
-        }
-        let area = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| (a.0 * b.1 - b.0 * a.1) as f64).sum::<f64>() / 2.0;
-        if area > best_area {
-            (best, best_area) = (ring, area);
+            let pts: Vec<[f64; 2]> = ring.iter().map(|&(x, y)| [x as f64 * cell, y as f64 * cell]).collect();
+            rings.push((area(&pts), pts));
         }
     }
-    best.iter().map(|&(x, y)| [x as f64 * cell, y as f64 * cell]).collect()
+    // the biggest counter-clockwise ring is the outside; clockwise rings are holes
+    let Some(outer) = rings.iter().enumerate().filter(|(_, r)| r.0 > 0.0).max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).map(|(k, _)| k) else { return Vec::new() };
+    let mut out = vec![rings[outer].1.clone()];
+    out.extend(rings.iter().filter(|r| r.0 < -0.5).map(|r| r.1.clone()));
+    out
 }
 
 /// Douglas-Peucker on a closed polygon: the corners that matter at `tol`.
@@ -1027,7 +1036,7 @@ mod tests {
         let mid = add(mul(u, 3.0), mul(v, 2.0));
         assert!((c[0] - mid[0]).hypot(c[1] - mid[1]) < 0.15, "{c:?}");
         // its outline is a few corners, not one per cell, and covers about the floor's 24 m2
-        assert!(plan.len() <= 8 && (area(&plan) - 24.0).abs() < 1.5, "{} {}", plan.len(), area(&plan));
+        assert!(plan.len() == 1 && plan[0].len() <= 12 && (area(&plan[0]) - 24.0).abs() < 1.5, "{} {}", plan[0].len(), area(&plan[0]));
     }
 
     #[test]
@@ -1042,7 +1051,23 @@ mod tests {
             .collect();
         let (_, _, len, wid, _, plan) = slab(&pts, [1.0, 1.0, 1.0], 0.01).unwrap();
         assert!(len * wid > 22.0, "{len} {wid}");
-        assert!((area(&plan) - 18.0).abs() < 1.0 && plan.len() >= 6 && plan.len() <= 8, "{} {}", plan.len(), area(&plan));
+        assert!(plan.len() == 1 && (area(&plan[0]) - 18.0).abs() < 1.0 && plan[0].len() >= 6 && plan[0].len() <= 8, "{} {}", plan[0].len(), area(&plan[0]));
+    }
+
+    #[test]
+    fn a_stair_opening_in_a_floor_is_a_hole() {
+        let mut rng = StdRng::seed_from_u64(10);
+        // 6 x 4 m with a 2 x 1 m opening in the middle: 22 m2
+        let pts: Vec<P3> = (0..80000)
+            .filter_map(|_| {
+                let (x, y) = (rng.gen_range(0.0..6.0), rng.gen_range(0.0..4.0));
+                (!((2.0..4.0).contains(&x) && (1.5..2.5).contains(&y))).then(|| [x, y, 1.0 + rng.gen_range(-0.003..0.003)])
+            })
+            .collect();
+        let (.., plan) = slab(&pts, [1.0, 1.0, 1.0], 0.01).unwrap();
+        assert_eq!(plan.len(), 2, "{}", plan.len());
+        assert!((area(&plan[0]) + area(&plan[1]) - 22.0).abs() < 1.0, "{} {}", area(&plan[0]), area(&plan[1]));
+        assert!(area(&plan[1]) < 0.0);
     }
 
     #[test]

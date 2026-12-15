@@ -113,8 +113,8 @@ pub fn slab(cloud: &Cloud, at: [f64; 3], tol: f64, thick: f64, keep: &(dyn Fn(&[
     let start = [c[0] - dir[0] * len / 2.0, c[1] - dir[1] * len / 2.0, c[2] - thick / 2.0];
     let xdir = [-dir[1], dir[0], 0.0];
     // the outline in the slab's own axes; a floor that is just a rectangle keeps the rectangle
-    let local: Vec<[f64; 2]> = plan.iter().map(|p| [(p[0] - start[0]) * dir[0] + (p[1] - start[1]) * dir[1], (p[0] - start[0]) * xdir[0] + (p[1] - start[1]) * xdir[1]]).collect();
-    let outline = if local.len() >= 3 && fit::area(&local) < 0.97 * len * wid { local } else { Vec::new() };
+    let local: Vec<Vec<[f64; 2]>> = plan.iter().map(|r| r.iter().map(|p| [(p[0] - start[0]) * dir[0] + (p[1] - start[1]) * dir[1], (p[0] - start[0]) * xdir[0] + (p[1] - start[1]) * xdir[1]]).collect()).collect();
+    let outline = if !local.is_empty() && (local.len() > 1 || fit::area(&local[0]) < 0.97 * len * wid) { local } else { Vec::new() };
     Some(Member {
         role: Role::Slab,
         item: Item { name: format!("{} {:.0} cm", tr!("Placă", "Slab"), thick * 100.0), sec: Section::Rect { w: wid, h: thick } },

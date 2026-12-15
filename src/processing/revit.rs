@@ -144,8 +144,9 @@ pub fn write(members: &[Member], fittings: &[Fitting], origin: P3) -> (String, V
                 let c = [corner(0.0, -wid / 2.0), corner(m.length, -wid / 2.0), corner(m.length, wid / 2.0), corner(0.0, wid / 2.0)];
                 out += &format!("slab\t{i}\t{name}\t{:.1}\t{}\t{}\t{}\t{}\n", thick * 1000.0, at(c[0]), at(c[1]), at(c[2]), at(c[3]));
                 // a floor that is not a rectangle: its outline at the top, one point after the other
-                if m.outline.len() >= 3 {
-                    let pts: Vec<String> = m.outline.iter().map(|q| at(corner(q[0], q[1]))).collect();
+                // (the first ring is the outside, the others are holes)
+                for ring in m.outline.iter().filter(|r| r.len() >= 3) {
+                    let pts: Vec<String> = ring.iter().map(|q| at(corner(q[0], q[1]))).collect();
                     out += &format!("loop\t{i}\t{}\n", pts.join("\t"));
                 }
             }
@@ -206,7 +207,7 @@ mod tests {
         assert_eq!(rows[2], "wall\t0\tWall 200\t200.0\t3.0000\t0.00000\t1.00000\t0.00000\t4.00000\t1.00000\t0.00000");
         // the slab's top outline is 0.1 m above its start, 5 m long and 4 m wide
         // an L-shaped floor also gets its outline, at the top, in the slab's own axes from its start
-        let l = Member { outline: vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], ..slab.clone() };
+        let l = Member { outline: vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]], ..slab.clone() };
         let (text, _) = write(&[l], &[], [0.0; 3]);
         let lp = text.lines().find(|r| r.starts_with("loop\t0\t")).expect("loop row");
         assert_eq!(lp.split('\t').count(), 2 + 6 * 3);

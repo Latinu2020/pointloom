@@ -30,8 +30,8 @@ pub fn save(p: &Project, origin: [f64; 3]) -> String {
         let role = ROLES.iter().find(|r| r.0 == m.role).map_or("beam", |r| r.1);
         out += &format!("member\t{role}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", item(&m.item), at(m.start), dir(m.axis), dir(m.xdir), m.length, m.rms, m.covered);
         // a slab's outline follows its member line
-        if !m.outline.is_empty() {
-            out += &format!("outline\t{}\n", m.outline.iter().map(|q| format!("{}\t{}", q[0], q[1])).collect::<Vec<_>>().join("\t"));
+        for ring in &m.outline {
+            out += &format!("outline\t{}\n", ring.iter().map(|q| format!("{}\t{}", q[0], q[1])).collect::<Vec<_>>().join("\t"));
         }
     }
     for f in &p.fittings {
@@ -91,7 +91,7 @@ pub fn load(text: &str, origin: [f64; 3]) -> Result<Project, String> {
                     while let Some(t) = c.num() {
                         v.push([t, c.num()?]);
                     }
-                    p.members.last_mut()?.outline = v;
+                    p.members.last_mut()?.outline.push(v);
                 }
                 "elbow" => {
                     let item = c.item()?;
@@ -132,7 +132,7 @@ mod tests {
     fn a_project_reads_back_as_it_was_written() {
         let pipe = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
         let hea = Family::Hea.items().into_iter().find(|i| i.name == "HEA 140").unwrap();
-        let m = Member { role: Role::Column, item: hea, start: [1.5, -2.25, 3.0], axis: [0.0, 0.0, 1.0], xdir: [0.6, 0.8, 0.0], length: 3.2, rms: 0.004, covered: 0.6, outline: vec![[0.0, -1.0], [2.0, -1.0], [2.0, 0.5], [0.0, 0.5]] };
+        let m = Member { role: Role::Column, item: hea, start: [1.5, -2.25, 3.0], axis: [0.0, 0.0, 1.0], xdir: [0.6, 0.8, 0.0], length: 3.2, rms: 0.004, covered: 0.6, outline: vec![vec![[0.0, -1.0], [2.0, -1.0], [2.0, 0.5], [0.0, 0.5]], vec![[0.5, -0.5], [0.5, 0.0], [1.0, 0.0]]] };
         let elbow = Fitting::Elbow { item: pipe.clone(), start: [1.0, 2.0, 3.0], dir: [1.0, 0.0, 0.0], centre: [1.0, 2.3, 3.0], normal: [0.0, 0.0, 1.0], angle: 1.25 };
         let tee = Fitting::Tee { run: pipe.clone(), branch: pipe, at: [4.0, 5.0, 6.0], run_dir: [0.0, 1.0, 0.0], branch_dir: [1.0, 0.0, 0.0], reach: 0.22 };
         let p = Project { files: vec![PathBuf::from("C:/scans/a b.e57")], members: vec![m], fittings: vec![elbow, tee] };

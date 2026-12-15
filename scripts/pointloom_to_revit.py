@@ -64,11 +64,11 @@ def parse(text):
                 out["slabs"].append({"name": r[2], "thick": float(r[3]),
                                      "corners": [[float(v) for v in r[4 + 3 * j:7 + 3 * j]] for j in range(4)]})
             elif k == "loop":
-                # the outline of the slab before it: x y z of each corner, in metres
+                # a ring of the outline of the slab before it (the first is the outside, the others holes): x y z of each corner, in metres
                 v = [float(x) for x in r[2:]]
                 if len(v) % 3 or len(v) < 9:
                     raise ValueError("a slab outline needs 3 or more points")
-                out["slabs"][-1]["loop"] = [v[j:j + 3] for j in range(0, len(v), 3)]
+                out["slabs"][-1].setdefault("loops", []).append([v[j:j + 3] for j in range(0, len(v), 3)])
             elif k == "xdir":
                 out["frames"][int(r[1])]["xdir"] = [float(v) for v in r[2:5]]
             else:
@@ -329,14 +329,16 @@ try:
                     break
                 if note:
                     report.append("slab: " + note)
-                pts = [pt(c, shift) for c in sl.get("loop", sl["corners"])]
-                z = pts[0].Z
-                loop = CurveLoop()
-                for j in range(len(pts)):
-                    p0, p1 = pts[j], pts[(j + 1) % len(pts)]
-                    loop.Append(Line.CreateBound(XYZ(p0.X, p0.Y, z), XYZ(p1.X, p1.Y, z)))
+                rings = sl.get("loops", [sl["corners"]])   # the outside first, then holes
                 loops = List[CurveLoop]()
-                loops.Add(loop)
+                z = pt(rings[0][0], shift).Z
+                for ring in rings:
+                    pts = [pt(c, shift) for c in ring]
+                    loop = CurveLoop()
+                    for j in range(len(pts)):
+                        p0, p1 = pts[j], pts[(j + 1) % len(pts)]
+                        loop.Append(Line.CreateBound(XYZ(p0.X, p0.Y, z), XYZ(p1.X, p1.Y, z)))
+                    loops.Add(loop)
                 floor = Floor.Create(doc, loops, ft.Id, level.Id)
                 # Floor.Create puts the top on the level: lift it to the scanned height
                 lift = floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)
