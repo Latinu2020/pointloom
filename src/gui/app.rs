@@ -65,8 +65,10 @@ pub struct App {
     chain: Vec<Stage>,
     /// how many elements the chain started with
     chain_from: Option<usize>,
-    /// where a selection window (Shift + drag, in Modelling) was started
-    window: Option<egui::Pos2>,
+    /// where a selection window (Shift + drag, or the window tool, in Modelling) was started
+    window: Option<(egui::Pos2, egui::Pos2)>,
+    /// the window tool is on: a plain left drag draws the window instead of turning the view
+    window_tool: bool,
     /// the work saved by itself the last time this scan was open, and how many elements it has: taken back only on request
     restorable: Option<(String, usize)>,
     /// when the work was last saved by itself, and what was written
@@ -133,6 +135,7 @@ impl App {
             slabs_pending: false,
             restorable: None,
             window: None,
+            window_tool: false,
             chain: Vec::new(),
             chain_from: None,
             autosaved: (0.0, String::new()),
@@ -752,7 +755,7 @@ impl App {
                 }
                 ui.label(RichText::new(&self.message).size(12.5).color(if self.failed { p.bad } else { p.dim }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(tr!("stânga: rotește   ·   dreapta: mută   ·   rotiță: zoom   ·   dublu clic: vezi tot", "left: rotate   ·   right: pan   ·   wheel: zoom   ·   double-click: fit all")).size(12.0).color(p.dim));
+                    ui.label(RichText::new(if self.window_tool { tr!("fereastră: trage un dreptunghi peste elemente   ·   dreapta: mută   ·   rotiță: zoom", "window: drag a rectangle over elements   ·   right: pan   ·   wheel: zoom") } else { tr!("stânga: rotește   ·   dreapta: mută   ·   rotiță: zoom   ·   dublu clic: vezi tot", "left: rotate   ·   right: pan   ·   wheel: zoom   ·   double-click: fit all") }).size(12.0).color(p.dim));
                 });
             });
         });
@@ -1056,20 +1059,22 @@ impl App {
             }
             // a window to pick several modelled elements: Shift and drag with the left button
             if self.modelling && !held {
-                if r.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.shift) {
-                    self.window = r.interact_pointer_pos();
+                if r.drag_started_by(egui::PointerButton::Primary) && (self.window_tool || ui.input(|i| i.modifiers.shift)) {
+                    self.window = ui.input(|i| i.pointer.press_origin()).map(|a| (a, a));
                 }
-                if let (Some(a), Some(b)) = (self.window, r.interact_pointer_pos()) {
+                // the far corner follows the pointer; the last one seen is used when the button is let go
+                if let (Some((a, b)), Some(now)) = (&mut self.window, ui.input(|i| i.pointer.latest_pos())) {
+                    let _ = a;
+                    *b = now;
+                }
+                if let Some((a, b)) = self.window {
                     let win = egui::Rect::from_two_pos(a, b);
                     ui.painter_at(rect).rect(win, 0.0, p.accent.gamma_multiply(0.15), egui::Stroke::new(1.2_f32, p.accent));
-                    if r.drag_stopped() {
+                    if r.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
                         self.window = None;
                         self.model.select_window(win, &proj);
                         self.message = self.model.said().to_string();
                     }
-                }
-                if r.drag_stopped() {
-                    self.window = None;
                 }
             }
             // the element picked in the list, or stepped to with the arrows: the view goes to it
@@ -1222,6 +1227,9 @@ impl App {
         }
         if button(icon::PERSPECTIVE, tr!("Vedere în perspectivă", "Perspective view"), !cam.ortho, 0.0) {
             cam.ortho = !cam.ortho;
+        }
+        if self.modelling && button(icon::SELECTION, tr!("Selectare cu fereastră: trage un dreptunghi peste elementele modelate (și Shift + trage)", "Window select: drag a rectangle over the modelled elements (also Shift + drag)"), self.window_tool, 0.0) {
+            self.window_tool = !self.window_tool;
         }
         if button(icon::CUBE_TRANSPARENT, tr!("Section box: lucrezi doar în cutie (în jurul elementului selectat, dacă e unul)", "Section box: work only inside the box (around the selected element, if any)"), self.sbox.on, 0.0) {
             let (lo, hi) = match self.model.selected_bounds().filter(|_| self.modelling) {
