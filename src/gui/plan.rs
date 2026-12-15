@@ -117,7 +117,7 @@ fn id_of(c: &Arc<Cloud>) -> usize {
 impl PlanView {
     /// New scan: the values that make sense for it.
     fn reset(&mut self, c: &Arc<Cloud>) {
-        *self = PlanView { mode: self.mode, cloud_id: id_of(c), members: std::mem::take(&mut self.members), ..Default::default() };
+        *self = PlanView { mode: self.mode, cloud_id: id_of(c), ..Default::default() };
         let (lo, hi) = (c.core[0], c.core[1]);
         self.z = (lo[2] as f64 + c.origin[2] + 1.2).min((hi[2] as f64 + lo[2] as f64) / 2.0 + c.origin[2]);
         let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.0);
@@ -243,6 +243,9 @@ impl PlanView {
                 }
             }
         });
+        if self.mode != Mode::Terrain {
+            self.ui_catalogue(ui, p);
+        }
         let (lo, hi) = (cloud.core[0], cloud.core[1]);
         let z0 = cloud.origin[2];
         match self.mode {
@@ -306,19 +309,24 @@ impl PlanView {
             if cloud.points.len() as u64 > 0 && (cloud.points.len() as u64) < cloud.total {
                 ui.label(RichText::new(tr!("Scanarea e rărită la citire; felia are mai puține puncte decât în fișier.", "The scan is thinned when read; the slice has fewer points than the file.")).size(12.0).color(p.dim));
             }
-            self.ui_catalogue(ui, p);
         }
     }
 
     /// The modelling controls: what to place and how tightly it must sit on the points.
     fn ui_catalogue(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.separator();
         ui.label(RichText::new(tr!("Modelare din catalog", "Model from the catalogue")).font(bold(14.5)));
+        ui.label(RichText::new(tr!("1. Alegi țeava sau profilul.  2. Apeși „Plasează la clic”.  3. Dai clic pe secțiunea elementului din vederea din dreapta.", "1. Pick the pipe or section.  2. Press “Place on click”.  3. Click the element's section in the view on the right.")).size(12.0).color(p.dim));
         let b = egui::Button::new(RichText::new(tr!(format!("{}  Plasează la clic", icon::CURSOR_CLICK), format!("{}  Place on click", icon::CURSOR_CLICK))).color(if self.place { p.on_accent } else { p.text })).fill(if self.place { p.accent } else { p.field });
         if ui.add_sized([ui.available_width(), 30.0], b).clicked() {
             self.place = !self.place;
             self.measure = false;
+            // elements are placed on the section, not on the overview of the cut position
+            if self.place && self.mode == Mode::Facade && !self.show_section {
+                self.show_section = true;
+                self.fit = true;
+            }
         }
         let families: Vec<Family> = [Family::Pipe].into_iter().chain(Family::STEEL).chain((self.mode == Mode::Plan).then_some(Family::Wall)).collect();
         if !families.contains(&self.family) {
@@ -621,6 +629,10 @@ impl PlanView {
         }
         if r.double_clicked() {
             self.fit = true;
+        }
+        if self.place && !self.measure && self.mode != Mode::Terrain {
+            let hint = tr!(format!("Clic pe secțiunea unui element: {}", self.family.name()), format!("Click an element's section: {}", self.family.name()));
+            painter.text(rect.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(14.0), Color32::from_rgb(247, 163, 36));
         }
         if self.place && !self.measure && r.clicked() && self.mode != Mode::Terrain && !(self.mode == Mode::Facade && !self.show_section) {
             if let Some(m) = r.interact_pointer_pos() {

@@ -345,7 +345,7 @@ impl App {
                 if ui.button(tr!(format!("{}  Deschide scanare", icon::FOLDER_OPEN), format!("{}  Open scan", icon::FOLDER_OPEN))).on_hover_text("Ctrl+O").clicked() {
                     self.open();
                 }
-                ui.add_enabled_ui((self.mesh.is_some() || self.detection.is_some()) && self.job.is_none(), |ui| {
+                ui.add_enabled_ui((self.mesh.is_some() || self.detection.is_some() || !self.plan.members.is_empty()) && self.job.is_none(), |ui| {
                     ui.menu_button(tr!(format!("{}  Exportă", icon::EXPORT), format!("{}  Export", icon::EXPORT)), |ui| {
                         for (ext, what) in [("obj", tr!("OBJ  ·  Blender, 3ds Max, ReCap", "OBJ  ·  Blender, 3ds Max, ReCap")), ("ply", "PLY  ·  MeshLab, CloudCompare"), ("stl", tr!("STL  ·  imprimare 3D, CAD", "STL  ·  3D printing, CAD"))] {
                             if ui.add_enabled(self.mesh.is_some(), egui::Button::new(what)).clicked() {

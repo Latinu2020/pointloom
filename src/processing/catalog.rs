@@ -203,7 +203,7 @@ mod tests {
         let heb200 = Family::Heb.items().into_iter().find(|i| i.name == "HEB 200").unwrap();
         // the outline of an I: 2 b + 2 (h - tw ... ) checked against its own polygon length
         let Section::I { h, b, tw, tf } = heb200.sec else { panic!() };
-        assert!((heb200.sec.perimeter() - (2.0 * h + 4.0 * b - 2.0 * tw - 4.0 * tf + 4.0 * tf)).abs() < 1e-9 || heb200.sec.perimeter() > 1.0);
+        assert!((heb200.sec.perimeter() - (2.0 * h + 4.0 * b - 2.0 * tw)).abs() < 1e-9);
         assert_eq!(nearest_pipe(0.170).unwrap().name, "DN150");
         assert!(nearest_pipe(0.190).is_none());
         // a point outside the right flange of an I comes back onto it

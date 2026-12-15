@@ -142,6 +142,12 @@ fn window(pts: &[P2], guess: P2, reach: f64) -> Vec<P2> {
 /// Lines the section up on the points around `guess`: tries it turned every 15 degrees, then moves and turns it
 /// onto the nearest points (iterative closest point) with a band that narrows down to `tol`.
 pub fn fit(sec: &Section, pts: &[P2], guess: P2, tol: f64) -> Option<Fit> {
+    let (coarse, near) = icp(sec, pts, guess, tol)?;
+    Some(polish(sec, &near, coarse, tol)).filter(|f| f.points >= 8)
+}
+
+/// ICP from every start: the best fit and the points it used.
+fn icp(sec: &Section, pts: &[P2], guess: P2, tol: f64) -> Option<(Fit, Vec<P2>)> {
     let mut pts = window(pts, guess, 0.6 * sec.diag() + 3.0 * tol);
     // shortcut: a dense cut is thinned to 3000 points for speed; enough for millimetres on one section
     if pts.len() > 3000 {
@@ -199,15 +205,18 @@ pub fn fit(sec: &Section, pts: &[P2], guess: P2, tol: f64) -> Option<Fit> {
             }
         }
     }
-    // ICP can settle one flange thickness off: search the neighbourhood on a grid, then on a finer one
-    let mut best = best?;
+    best.map(|b| (b, pts))
+}
+
+/// ICP can settle one flange thickness off: search the neighbourhood on a grid, then on a finer one.
+fn polish(sec: &Section, pts: &[P2], mut best: Fit, tol: f64) -> Fit {
     for (reach, step, turn) in [(0.04f64, 0.004f64, 2f64.to_radians()), (0.004, 0.0005, 0.3f64.to_radians())] {
         let n = (reach / step).round() as i32;
         let around = best.clone();
         for i in -n..=n {
             for j in -n..=n {
                 for k in -2..=2 {
-                    let f = evaluate(sec, &pts, [around.centre[0] + i as f64 * step, around.centre[1] + j as f64 * step], around.angle + k as f64 * turn / 2.0, tol);
+                    let f = evaluate(sec, pts, [around.centre[0] + i as f64 * step, around.centre[1] + j as f64 * step], around.angle + k as f64 * turn / 2.0, tol);
                     if f.loss < best.loss {
                         best = f;
                     }
@@ -215,12 +224,15 @@ pub fn fit(sec: &Section, pts: &[P2], guess: P2, tol: f64) -> Option<Fit> {
             }
         }
     }
-    Some(best).filter(|f| f.points >= 8)
+    best
 }
 
 /// The size of a family that fits the points best: each size is fitted and scored by its loss and coverage.
 pub fn fit_best(family: Family, pts: &[P2], guess: P2, tol: f64) -> Option<(Item, Fit)> {
-    family.items().into_iter().filter_map(|i| fit(&i.sec, pts, guess, tol).map(|f| (i, f))).min_by(|a, b| a.1.score.total_cmp(&b.1.score))
+    // every size gets the cheap ICP; only the best one is polished
+    let (item, (coarse, near)) = family.items().into_iter().filter_map(|i| icp(&i.sec, pts, guess, tol).map(|r| (i, r))).min_by(|a, b| a.1 .0.score.total_cmp(&b.1 .0.score))?;
+    let f = polish(&item.sec, &near, coarse, tol);
+    Some((item, f)).filter(|(_, f)| f.points >= 8)
 }
 
 /// The circle the click is on (or inside): of the circles through three points near `guess`, the one with the most
@@ -414,7 +426,12 @@ pub fn wall(pts: &[P2], guess: P2, tol: f64) -> Option<(Item, Fit)> {
     let off = side * thick / 2.0;
     let centre = [fc[0] + c * mid - s * off, fc[1] + s * mid + c * off];
     let rms = (face.iter().map(|&q| across(a, fc, q).powi(2)).sum::<f64>() / m).sqrt();
-    let covered = (ts[lo..=hi].len() as f64 * 0.02 / len).min(1.0);
+    let strips = ((len / 0.02).ceil() as usize).max(1);
+    let mut seen = vec![false; strips];
+    for &t in &ts[lo..=hi] {
+        seen[(((t - ts[lo]) / 0.02) as usize).min(strips - 1)] = true;
+    }
+    let covered = seen.iter().filter(|&&b| b).count() as f64 / strips as f64;
     Some((item, Fit { centre, angle: a, rms, points: hi - lo + 1, covered, loss: 0.0, score: 0.0 }))
 }
 
@@ -461,6 +478,33 @@ mod tests {
         assert!(f.rms < 0.003);
         let (item, _) = fit_best(Family::Heb, &pts, [2.05, 1.05], 0.008).unwrap();
         assert_eq!(item.name, "HEB 200");
+    }
+
+    /// a pipe of 0.2 m along y from -2 to 3 with a 0.3 m hole in it: a gap limit of 0.5 m runs through, 0.2 m stops
+    #[test]
+    fn the_length_follows_the_scan_across_small_gaps_only() {
+        use super::super::contour::Plane;
+        use super::super::cloud::Pt;
+        let mut rng = StdRng::seed_from_u64(9);
+        let mut points = Vec::new();
+        for k in 0..500 {
+            let y = -2.0 + k as f32 * 0.01;
+            if (0.5..0.8).contains(&y) {
+                continue;
+            }
+            for j in 0..40 {
+                let a = j as f32 / 40.0 * std::f32::consts::TAU;
+                points.push(Pt { pos: [0.1 * a.cos() + rng.gen_range(-0.002..0.002), y, 0.1 * a.sin()], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] });
+            }
+        }
+        let cloud = Cloud { total: points.len() as u64, points, ..Default::default() };
+        // the cut is the plane y = 0: u runs along x, v along z
+        let pl = Plane { origin: nalgebra::Vector3::zeros(), u: nalgebra::Vector3::x(), v: nalgebra::Vector3::z(), n: nalgebra::Vector3::y() };
+        let sec = Section::Circle { d: 0.2 };
+        let (t0, t1) = extent(&cloud, &pl, &sec, [0.0, 0.0], 0.0, 0.01, 0.5).unwrap();
+        assert!((t0 + 2.0).abs() < 0.06 && (t1 - 3.0).abs() < 0.06, "{t0} {t1}");
+        let (t0, t1) = extent(&cloud, &pl, &sec, [0.0, 0.0], 0.0, 0.01, 0.2).unwrap();
+        assert!((t0 + 2.0).abs() < 0.06 && (t1 - 0.5).abs() < 0.06, "{t0} {t1}");
     }
 
     #[test]
