@@ -125,6 +125,7 @@ pub fn slab(cloud: &Cloud, at: [f64; 3], tol: f64, thick: f64, keep: &(dyn Fn(&[
         rms,
         covered: share,
         outline,
+        alt: None,
     })
 }
 
@@ -338,7 +339,7 @@ mod tests {
 
     fn member(family: Family, role: Role, name: &str, start: [f64; 3], axis: [f64; 3], length: f64) -> Member {
         let item = family.items().into_iter().find(|i| i.name == name).unwrap();
-        Member { role, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0, outline: Vec::new() }
+        Member { role, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None }
     }
 
     #[test]

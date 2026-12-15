@@ -25,6 +25,8 @@ pub struct Fit {
     loss: f64,
     /// `loss` plus the outline left uncovered: picks the size
     score: f64,
+    /// the runner-up size, set by `fit_best`
+    pub alt: Option<(String, f64)>,
 }
 
 /// What an element is in the model.
@@ -54,6 +56,8 @@ pub struct Member {
     /// a slab's outline in plan, as (along the axis, along xdir) from `start`: the outer ring, then any holes;
     /// empty = the rectangle of its section
     pub outline: Vec<Vec<[f64; 2]>>,
+    /// the next best size of the family and how much worse it scored (a share), for the user to check; not saved
+    pub alt: Option<(String, f64)>,
 }
 
 impl Member {
@@ -118,7 +122,7 @@ fn evaluate(sec: &Section, pts: &[P2], centre: P2, angle: f64, tol: f64) -> Fit 
     }
     let covered = seen.iter().filter(|&&b| b).count() as f64 / bins as f64;
     let n = pts.len().max(1) as f64;
-    Fit { centre, angle, rms: if on > 0 { (sq / on as f64).sqrt() } else { f64::INFINITY }, points: on, covered, loss: loss / (tol * tol * n), score: loss / (tol * tol * n) + (1.0 - covered) }
+    Fit { centre, angle, rms: if on > 0 { (sq / on as f64).sqrt() } else { f64::INFINITY }, points: on, covered, loss: loss / (tol * tol * n), score: loss / (tol * tol * n) + (1.0 - covered), alt: None }
 }
 
 /// The points near `guess` that a section this size could touch.
@@ -439,7 +443,7 @@ impl Fitting {
             Fitting::Elbow { .. } => Vec::new(),
             Fitting::Tee { run, branch, at, run_dir, branch_dir, reach } => {
                 let side = |d: P3| unit(cross(d, if d[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
-                let piece = |item: &Item, start: P3, axis: P3, length: f64| Member { role: Role::Pipe, item: item.clone(), start, axis, xdir: side(axis), length, rms: 0.0, covered: 0.0, outline: Vec::new() };
+                let piece = |item: &Item, start: P3, axis: P3, length: f64| Member { role: Role::Pipe, item: item.clone(), start, axis, xdir: side(axis), length, rms: 0.0, covered: 0.0, outline: Vec::new(), alt: None };
                 vec![piece(run, sub(*at, mul(*run_dir, *reach)), *run_dir, 2.0 * reach), piece(branch, *at, *branch_dir, *reach)]
             }
         }
@@ -549,7 +553,7 @@ pub fn detected_pipe(o: &super::detect::Object) -> Option<Member> {
     let axis = unit(sub(b, a));
     let xdir = unit(cross(axis, if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
     let length = dot(sub(b, a), sub(b, a)).sqrt();
-    Some(Member { role: Role::Pipe, item, start: a, axis, xdir, length, rms: o.rms as f64, covered: 1.0, outline: Vec::new() })
+    Some(Member { role: Role::Pipe, item, start: a, axis, xdir, length, rms: o.rms as f64, covered: 1.0, outline: Vec::new(), alt: None })
 }
 
 /// True when `a` lies along `b`: parallel, on its axis, and over half of the shorter one's length shared.
@@ -715,8 +719,13 @@ pub fn refine(sec: &Section, pts: &[P2], centre: P2, angle: f64, tol: f64) -> Op
 /// The size of a family that fits the points best: each size is fitted and scored by its loss and coverage.
 pub fn fit_best(family: Family, pts: &[P2], guess: P2, tol: f64) -> Option<(Item, Fit)> {
     // every size gets the cheap ICP; only the best one is polished
-    let (item, (coarse, near)) = family.items().into_iter().filter_map(|i| icp(&i.sec, pts, guess, tol).map(|r| (i, r))).min_by(|a, b| a.1 .0.score.total_cmp(&b.1 .0.score))?;
-    let f = polish(&item.sec, &near, coarse, tol);
+    let mut all: Vec<(Item, (Fit, Vec<P2>))> = family.items().into_iter().filter_map(|i| icp(&i.sec, pts, guess, tol).map(|r| (i, r))).collect();
+    all.sort_by(|a, b| a.1 .0.score.total_cmp(&b.1 .0.score));
+    // the runner-up and how much worse its score is: sizes that differ by a few mm are easy to mix up
+    let alt = all.get(1).map(|(i, r)| (i.name.clone(), (r.0.score / all[0].1 .0.score.max(1e-9) - 1.0).max(0.0)));
+    let (item, (coarse, near)) = all.into_iter().next()?;
+    let mut f = polish(&item.sec, &near, coarse, tol);
+    f.alt = alt;
     Some((item, f)).filter(|(_, f)| f.points >= 8)
 }
 
@@ -826,7 +835,7 @@ pub fn member(role: Role, item: Item, f: &Fit, pl: &Plane, t0: f64, t1: f64) -> 
     let (o, u, v, n) = ([pl.origin.x, pl.origin.y, pl.origin.z], [pl.u.x, pl.u.y, pl.u.z], [pl.v.x, pl.v.y, pl.v.z], [pl.n.x, pl.n.y, pl.n.z]);
     let at = add(o, add(mul(u, f.centre[0]), mul(v, f.centre[1])));
     let (s, c) = f.angle.sin_cos();
-    Member { role, item, start: add(at, mul(n, t0)), axis: n, xdir: add(mul(u, c), mul(v, s)), length: t1 - t0, rms: f.rms, covered: f.covered, outline: Vec::new() }
+    Member { role, item, start: add(at, mul(n, t0)), axis: n, xdir: add(mul(u, c), mul(v, s)), length: t1 - t0, rms: f.rms, covered: f.covered, outline: Vec::new(), alt: f.alt.clone() }
 }
 
 /// A wall clicked in a plan cut: the face nearest `guess` (a line through the points), the other face if the scan
@@ -921,7 +930,7 @@ pub fn wall(pts: &[P2], guess: P2, tol: f64) -> Option<(Item, Fit)> {
         seen[(((t - ts[lo]) / 0.02) as usize).min(strips - 1)] = true;
     }
     let covered = seen.iter().filter(|&&b| b).count() as f64 / strips as f64;
-    Some((item, Fit { centre, angle: a, rms, points: hi - lo + 1, covered, loss: 0.0, score: 0.0 }))
+    Some((item, Fit { centre, angle: a, rms, points: hi - lo + 1, covered, loss: 0.0, score: 0.0, alt: None }))
 }
 
 #[cfg(test)]
@@ -965,8 +974,10 @@ mod tests {
         let da = (f.angle - a).rem_euclid(std::f64::consts::PI);
         assert!(da.min(std::f64::consts::PI - da) < 0.02, "{f:?}");
         assert!(f.rms < 0.003);
-        let (item, _) = fit_best(Family::Heb, &pts, [2.05, 1.05], 0.008).unwrap();
+        let (item, f) = fit_best(Family::Heb, &pts, [2.05, 1.05], 0.008).unwrap();
         assert_eq!(item.name, "HEB 200");
+        let (next, worse) = f.alt.unwrap();
+        assert!(next != "HEB 200" && worse >= 0.0, "{next} {worse}");
     }
 
     /// a pipe of 0.2 m along y from -2 to 3 with a 0.3 m hole in it: a gap limit of 0.5 m runs through, 0.2 m stops
@@ -1083,7 +1094,7 @@ mod tests {
 
     fn pipe(start: P3, axis: P3, length: f64) -> Member {
         let it = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
-        Member { role: Role::Pipe, item: it, start, axis: unit(axis), xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 0.0, outline: Vec::new() }
+        Member { role: Role::Pipe, item: it, start, axis: unit(axis), xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 0.0, outline: Vec::new(), alt: None }
     }
 
     fn dn(n: &str) -> Item {

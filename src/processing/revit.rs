@@ -163,7 +163,7 @@ mod tests {
 
     fn pipe(start: P3, axis: P3, length: f64) -> Member {
         let item = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
-        Member { role: Role::Pipe, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0, outline: Vec::new() }
+        Member { role: Role::Pipe, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None }
     }
 
     /// POINTLOOM_PROJECT=<file.pointloom> prints how well each fitting of a real project finds its pipes.
@@ -198,8 +198,8 @@ mod tests {
     #[test]
     fn walls_and_slabs_get_their_rows() {
         use crate::processing::catalog::{Item, Section};
-        let wall = Member { role: Role::Wall, item: Item { name: "Wall 200".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [2.0, 1.0, 0.0], axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: 3.0, rms: 0.0, covered: 1.0, outline: Vec::new() };
-        let slab = Member { role: Role::Slab, item: Item { name: "Slab 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: Vec::new() };
+        let wall = Member { role: Role::Wall, item: Item { name: "Wall 200".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [2.0, 1.0, 0.0], axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: 3.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        let slab = Member { role: Role::Slab, item: Item { name: "Slab 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
         let (text, notes) = write(&[wall, slab.clone()], &[], [0.0; 3]);
         assert!(notes.is_empty(), "{notes:?}");
         let rows: Vec<&str> = text.lines().collect();

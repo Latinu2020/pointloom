@@ -396,9 +396,10 @@ mod tests {
             rms: 0.002,
             covered: 0.6,
             outline: Vec::new(),
+            alt: None,
         };
         // an L-shaped floor: its outline becomes a flat polygon extruded down
-        let l = Member { role: Role::Slab, item: Item { name: "Slab 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], vec![[0.5, 1.0], [0.5, 1.5], [1.0, 1.5], [1.0, 1.0]]] };
+        let l = Member { role: Role::Slab, item: Item { name: "Slab 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], vec![[0.5, 1.0], [0.5, 1.5], [1.0, 1.5], [1.0, 1.0]]] , alt: None };
         let elbow = Fitting::Elbow { item: beam.item.clone(), start: [0.0, 0.0, 3.0], dir: [1.0, 0.0, 0.0], centre: [0.0, 0.3, 3.0], normal: [0.0, 0.0, 1.0], angle: 1.5 };
         write(&objs.iter().collect::<Vec<_>>(), &[beam, l], &[elbow], [436000.0, 919000.0, 12.0], &path).unwrap();
         let s = std::fs::read_to_string(&path).unwrap();

@@ -84,7 +84,7 @@ pub fn load(text: &str, origin: [f64; 3]) -> Result<Project, String> {
                     let role = ROLES.iter().find(|r| r.1 == role)?.0;
                     let item = c.item()?;
                     let (start, axis, xdir) = (c.p3(o)?, c.p3(z)?, c.p3(z)?);
-                    p.members.push(Member { role, item, start, axis, xdir, length: c.num()?, rms: c.num()?, covered: c.num()?, outline: Vec::new() });
+                    p.members.push(Member { role, item, start, axis, xdir, length: c.num()?, rms: c.num()?, covered: c.num()?, outline: Vec::new(), alt: None });
                 }
                 "outline" => {
                     let mut v = Vec::new();
@@ -132,7 +132,7 @@ mod tests {
     fn a_project_reads_back_as_it_was_written() {
         let pipe = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
         let hea = Family::Hea.items().into_iter().find(|i| i.name == "HEA 140").unwrap();
-        let m = Member { role: Role::Column, item: hea, start: [1.5, -2.25, 3.0], axis: [0.0, 0.0, 1.0], xdir: [0.6, 0.8, 0.0], length: 3.2, rms: 0.004, covered: 0.6, outline: vec![vec![[0.0, -1.0], [2.0, -1.0], [2.0, 0.5], [0.0, 0.5]], vec![[0.5, -0.5], [0.5, 0.0], [1.0, 0.0]]] };
+        let m = Member { role: Role::Column, item: hea, start: [1.5, -2.25, 3.0], axis: [0.0, 0.0, 1.0], xdir: [0.6, 0.8, 0.0], length: 3.2, rms: 0.004, covered: 0.6, outline: vec![vec![[0.0, -1.0], [2.0, -1.0], [2.0, 0.5], [0.0, 0.5]], vec![[0.5, -0.5], [0.5, 0.0], [1.0, 0.0]]] , alt: None };
         let elbow = Fitting::Elbow { item: pipe.clone(), start: [1.0, 2.0, 3.0], dir: [1.0, 0.0, 0.0], centre: [1.0, 2.3, 3.0], normal: [0.0, 0.0, 1.0], angle: 1.25 };
         let tee = Fitting::Tee { run: pipe.clone(), branch: pipe, at: [4.0, 5.0, 6.0], run_dir: [0.0, 1.0, 0.0], branch_dir: [1.0, 0.0, 0.0], reach: 0.22 };
         let p = Project { files: vec![PathBuf::from("C:/scans/a b.e57")], members: vec![m], fittings: vec![elbow, tee] };

@@ -1085,7 +1085,11 @@ impl Modeller {
         let paint = ui.painter_at(frame);
         paint.rect(frame, 8.0, p.panel.gamma_multiply(0.96), Stroke::new(1.0_f32, p.line));
         paint.text(frame.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, tr!(format!("Secțiune · {}", m.item.name), format!("Section · {}", m.item.name)), bold(13.5), p.text);
-        paint.text(frame.left_top() + vec2(12.0, 29.0), Align2::LEFT_TOP, format!("±{:.1} mm  ·  {:.0} %", m.rms * 1000.0, m.covered * 100.0), FontId::proportional(11.5), p.dim);
+        paint.text(frame.left_top() + vec2(12.0, 29.0), Align2::LEFT_TOP, {
+            // a size that scored almost as well is worth a look: HEA, HEB and IPE differ by a few millimetres
+            let close = m.alt.as_ref().filter(|(_, worse)| *worse < 0.5).map_or(String::new(), |(n, worse)| format!("  ·  {} {n} (+{:.0} %)", tr!("aproape:", "close:"), worse * 100.0));
+            format!("±{:.1} mm  ·  {:.0} %{close}", m.rms * 1000.0, m.covered * 100.0)
+        }, FontId::proportional(11.5), p.dim);
         let clip = ui.painter_at(area);
         clip.rect_filled(area, 4.0, Color32::from_black_alpha(70));
         let dot = (1.0 + 0.25 * f.zoom.sqrt()).min(2.5);
@@ -1183,7 +1187,7 @@ mod tests {
     #[test]
     fn an_l_shaped_slab_is_drawn_as_its_outline() {
         let sec = Section::Rect { w: 4.0, h: 0.2 };
-        let m = Member { role: Role::Slab, item: crate::processing::catalog::Item { name: "Slab".into(), sec }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], vec![[0.5, 1.0], [0.5, 1.5], [1.0, 1.5], [1.0, 1.0]]] };
+        let m = Member { role: Role::Slab, item: crate::processing::catalog::Item { name: "Slab".into(), sec }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], vec![[0.5, 1.0], [0.5, 1.5], [1.0, 1.5], [1.0, 1.0]]] , alt: None };
         let md = Modeller { members: vec![m], ..Default::default() };
         // the solid's volume (signed tetrahedra to the origin) is the L's 14 m2 less a 0.25 m2 hole, times 0.2 m
         let v: f64 = md.solids().chunks(3).map(|t| {
@@ -1196,7 +1200,7 @@ mod tests {
     #[test]
     fn ends_can_be_moved_and_an_element_split() {
         let hea = Family::Hea.items().into_iter().find(|i| i.name == "HEA 140").unwrap();
-        let m = Member { role: Role::Beam, item: hea, start: [0.0, 0.0, 3.0], axis: [1.0, 0.0, 0.0], xdir: [0.0, 0.0, 1.0], length: 4.0, rms: 0.0, covered: 1.0, outline: Vec::new() };
+        let m = Member { role: Role::Beam, item: hea, start: [0.0, 0.0, 3.0], axis: [1.0, 0.0, 0.0], xdir: [0.0, 0.0, 1.0], length: 4.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
         let mut md = Modeller { members: vec![m], ..Default::default() };
         // the far end moves up: the beam tilts, its section stays square to the new axis
         md.set_ends(0, [0.0, 0.0, 3.0], [3.0, 0.0, 7.0]);
