@@ -2,7 +2,7 @@
 //! the points across it and stretched along it. The section of the scan at the selected element is shown beside.
 
 use super::render::Solid;
-use super::theme::{bold, Palette};
+use super::theme::{bold, gap, title, Palette};
 use crate::processing::catalog::{self, Family, Section};
 use crate::processing::contour::Plane;
 use crate::processing::detect::Object;
@@ -897,7 +897,7 @@ impl Modeller {
 
     /// The left panel: catalogue, direction, tolerances and what a click does.
     pub fn ui_left(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.label(RichText::new(tr!("Modelare din catalog", "Model from the catalogue")).font(bold(15.0)));
+        title(ui, tr!("Modelare din catalog", "Model from the catalogue"));
         ui.label(RichText::new(tr!("Elementul ales se aliniază pe norul de puncte și se întinde pe lungimea lui.", "The chosen element is lined up on the point cloud and stretched along its length.")).size(12.0).color(p.dim));
 
         Self::step(ui, p, "1", tr!("Catalog", "Catalogue"));
@@ -1034,7 +1034,7 @@ impl Modeller {
 
     /// The right panel: the list of elements and the sheet of the selected one.
     pub fn ui_right(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.label(RichText::new(tr!(format!("Elemente · {}", self.members.len()), format!("Elements · {}", self.members.len()))).font(bold(14.5)));
+        title(ui, &tr!(format!("Elemente · {}", self.members.len()), format!("Elements · {}", self.members.len())));
         if self.members.is_empty() {
             ui.label(RichText::new(tr!("Nimic modelat încă.", "Nothing modelled yet.")).size(12.0).color(p.dim));
             return;
@@ -1136,8 +1136,8 @@ impl Modeller {
         }
         let Some(m) = self.selected.and_then(|i| self.members.get_mut(i)) else { return };
         ui.add_space(10.0);
-        ui.separator();
-        ui.label(RichText::new(tr!("Element selectat", "Selected element")).font(bold(14.5)));
+        gap(ui);
+        title(ui, tr!("Element selectat", "Selected element"));
         let mut resized = None;
         egui::Grid::new("sheet").num_columns(2).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
             let dim = |t: &str| RichText::new(t).size(12.5).color(p.dim);

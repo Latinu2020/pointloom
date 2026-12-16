@@ -1,6 +1,6 @@
 //! The window: the scan and the reconstruction on the left, the 3D view in the middle, the display on the right.
 use super::render::{nice, turbo, Camera, Color, Renderer, Scene};
-use super::theme::{self, bold, Palette};
+use super::theme::{self, bold, end_card, gap, title, Palette};
 use super::plan::PlanView;
 use crate::processing::{contour, detect, dxf, ifc, export::export, reconstruct, Cloud, Detection, Kind, Mesh, Params, Quality, Surface};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, RichText, Sense, Stroke};
@@ -296,8 +296,9 @@ impl App {
                 }
                 self.scene.cam.fit(self.core[0], self.core[1]);
                 if self.shot.is_some() && std::env::var_os("POINTLOOM_RESTORE").is_some() {
-                    // tests: take back the last session, as the button does
+                    // tests: take back the last session, as the button does; POINTLOOM_MODELLING shows it in Modelling
                     self.restore();
+                    self.modelling = std::env::var_os("POINTLOOM_MODELLING").is_some();
                 }
                 if let (true, Ok(name)) = (self.shot.is_some(), std::env::var("POINTLOOM_EXTRACT")) {
                     // tests: choose a family by name and extract it from the whole scan
@@ -866,7 +867,12 @@ impl App {
                     }
                 }
             });
+            // the cards reach into the panel's margin
+            ui.visuals_mut().clip_rect_margin = 12.0;
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(10.0);
+                ui.scope(|ui| {
+                ui.set_max_width(ui.available_width() - 6.0);
                 title(ui, tr!("Scanare", "Scan"));
                 let mut gone = None;
                 for (i, f) in self.files.iter().enumerate() {
@@ -1042,6 +1048,8 @@ impl App {
                     row(ui, &p, tr!("Detaliu", "Detail"), &format!("{:.1} cm", self.info.0 * 100.0));
                     row(ui, &p, tr!("Timp", "Time"), &format!("{:.1} s", self.info.1));
                 }
+                });
+                end_card(ui);
             });
         });
     }
@@ -1052,13 +1060,18 @@ impl App {
         }
         let p = self.pal();
         egui::SidePanel::right("right").default_width(250.0).width_range(230.0..=480.0).resizable(true).frame(panel(&p)).show(ctx, |ui| {
+            // the cards reach into the panel's margin
+            ui.visuals_mut().clip_rect_margin = 12.0;
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(10.0);
+                ui.scope(|ui| {
                 // nothing is wider than the panel: a long row would push the buttons out of sight
                 ui.set_max_width(ui.available_width());
                 ui.spacing_mut().slider_width = 90.0;
                 if self.modelling {
                     self.model.ui_right(ui, &p);
-                    ui.add_space(12.0);
+                    end_card(ui);
+                    ui.add_space(20.0);
                     let b = egui::Button::new(RichText::new(tr!(format!("{}  Exportă IFC", icon::EXPORT), format!("{}  Export IFC", icon::EXPORT))).color(p.on_accent)).fill(p.accent);
                     if ui.add_enabled_ui(self.job.is_none() && !self.model.members.is_empty(), |ui| ui.add_sized([ui.available_width(), 36.0], b)).inner.clicked() {
                         self.save_ifc();
@@ -1069,8 +1082,9 @@ impl App {
                     if self.plan.ui_right(ui, &p) && self.job.is_none() {
                         self.save_contours();
                     }
+                    end_card(ui);
                     if self.detection.is_some() {
-                        ui.add_space(6.0);
+                        ui.add_space(20.0);
                         let b = egui::Button::new(RichText::new(tr!(format!("{}  Exportă IFC", icon::EXPORT), format!("{}  Export IFC", icon::EXPORT))).color(p.on_accent)).fill(p.accent);
                         if ui.add_enabled_ui(self.job.is_none(), |ui| ui.add_sized([ui.available_width(), 34.0], b)).inner.clicked() {
                             self.save_ifc();
@@ -1081,10 +1095,10 @@ impl App {
                 title(ui, tr!("Straturi", "Layers"));
                 let s = &mut self.scene;
                 ui.checkbox(&mut s.points, tr!("Nor de puncte", "Point cloud"));
-                ui.add_enabled_ui(self.mesh.is_some(), |ui| {
+                if self.mesh.is_some() {
                     ui.checkbox(&mut s.mesh, tr!("Suprafață", "Surface"));
                     ui.add_enabled(s.mesh, egui::Checkbox::new(&mut s.wire, tr!("Muchiile triunghiurilor", "Triangle edges")));
-                });
+                }
                 ui.checkbox(&mut s.grid, tr!("Grilă la sol", "Ground grid"));
                 ui.add_enabled(self.detection.is_some(), egui::Checkbox::new(&mut self.want_found, tr!("Obiecte detectate", "Detected objects")));
                 gap(ui);
@@ -1113,6 +1127,8 @@ impl App {
                     slider(ui, &p, tr!("Până la", "To"), egui::Slider::new(&mut b, lo + z0..=hi + z0).suffix(" m").max_decimals(2));
                     s.cut = [a.min(b) - z0, b - z0];
                 }
+                });
+                end_card(ui);
             });
         });
     }
@@ -1511,15 +1527,6 @@ fn kind_color(k: Kind) -> Color32 {
 }
 fn panel(p: &Palette) -> egui::Frame {
     egui::Frame::none().fill(p.panel).inner_margin(egui::Margin::same(16.0))
-}
-fn title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).font(bold(14.5)));
-    ui.add_space(1.0);
-}
-fn gap(ui: &mut egui::Ui) {
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
 }
 fn row(ui: &mut egui::Ui, p: &Palette, name: &str, value: &str) {
     ui.horizontal(|ui| {

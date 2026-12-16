@@ -1,6 +1,6 @@
 //! The contour window: a plan section, a façade section, or the contour lines of the terrain, over the scan's points.
 use super::render::{nice, turbo};
-use super::theme::{bold, Palette};
+use super::theme::{bold, gap, title, Palette};
 use crate::processing::contour::{self, Output, Plane, Request};
 use crate::processing::dxf::Poly;
 use crate::processing::Cloud;
@@ -209,7 +209,7 @@ impl PlanView {
         if self.cloud_id != id_of(cloud) {
             self.reset(cloud);
         }
-        ui.label(RichText::new(tr!("Contururi", "Contours")).font(bold(14.5)));
+        title(ui, tr!("Contururi", "Contours"));
         ui.label(RichText::new(tr!("Alegi tipul și locul tăieturii, apoi extragi conturul.", "Choose the kind and place of the cut, then extract the contour.")).size(12.0).color(p.dim));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -300,7 +300,7 @@ impl PlanView {
     /// The right panel. True when the user asks to save the DXF.
     pub fn ui_right(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let mut save = false;
-        ui.label(RichText::new(tr!("Afișare", "Display")).font(bold(14.5)));
+        title(ui, tr!("Afișare", "Display"));
         ui.checkbox(&mut self.show_points, tr!("Punctele din felie", "Slice points"));
         ui.checkbox(&mut self.show_lines, tr!("Conturul", "Contour"));
         ui.checkbox(&mut self.measure, tr!("Măsoară (două clicuri)", "Measure (two clicks)"));
@@ -309,8 +309,8 @@ impl PlanView {
             ui.label(RichText::new(format!("{d:.3} m")).font(bold(15.0)).color(p.accent));
         }
         ui.add_space(8.0);
-        ui.separator();
-        ui.label(RichText::new(tr!("Rezultat", "Result")).font(bold(14.5)));
+        gap(ui);
+        title(ui, tr!("Rezultat", "Result"));
         match &self.out {
             None => {
                 ui.label(RichText::new(tr!("Încă nimic extras.", "Nothing extracted yet.")).color(p.dim));

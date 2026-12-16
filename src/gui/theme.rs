@@ -7,6 +7,8 @@ pub struct Palette {
     pub bar: Color32,
     pub panel: Color32,
     pub field: Color32,
+    /// the cards the side panels are grouped in
+    pub card: Color32,
     pub line: Color32,
     pub text: Color32,
     pub dim: Color32,
@@ -25,6 +27,7 @@ pub fn palette(dark: bool) -> Palette {
             bar: c(0x15181B),
             panel: c(0x1C2024),
             field: c(0x282D33),
+            card: c(0x23282D),
             line: c(0x3A4149),
             text: c(0xE4E8EB),
             dim: c(0x8E979F),
@@ -37,8 +40,9 @@ pub fn palette(dark: bool) -> Palette {
         Palette {
             dark,
             bar: c(0xFFFFFF),
-            panel: c(0xF7F8F9),
+            panel: c(0xF0F2F4),
             field: c(0xE9ECEF),
+            card: c(0xFFFFFF),
             line: c(0xD8DDE2),
             text: c(0x1D2429),
             dim: c(0x66717A),
@@ -70,6 +74,31 @@ pub fn fonts(ctx: &egui::Context) {
     // the icons in the bold family as well
     f.families.get_mut(&FontFamily::Name("bold".into())).unwrap().insert(1, "phosphor".into());
     ctx.set_fonts(f);
+}
+
+/// Opens a card with `text` as its title, closing the one before; the card is drawn under what goes in it once
+/// `gap` or `end_card` closes it.
+pub fn title(ui: &mut egui::Ui, text: &str) {
+    end_card(ui);
+    let at = (ui.painter().add(egui::Shape::Noop), ui.cursor().top());
+    ui.data_mut(|d| d.insert_temp(egui::Id::new("card"), Some(at)));
+    ui.label(egui::RichText::new(text).font(bold(14.5)));
+    ui.add_space(1.0);
+}
+
+/// Closes the open card, if any.
+pub fn end_card(ui: &mut egui::Ui) {
+    let Some(Some((shape, top))) = ui.data_mut(|d| d.remove_temp::<Option<(egui::layers::ShapeIdx, f32)>>(egui::Id::new("card"))) else { return };
+    let p = palette(ui.visuals().dark_mode);
+    let r = ui.max_rect();
+    let rect = egui::Rect::from_min_max(egui::pos2(r.left() - 10.0, top - 10.0), egui::pos2(r.right() + 10.0, ui.min_rect().bottom() + 10.0));
+    ui.painter().set(shape, egui::epaint::RectShape::new(rect, 8.0, p.card, Stroke::new(1.0_f32, p.line)));
+}
+
+/// Closes the open card and leaves room before the next one.
+pub fn gap(ui: &mut egui::Ui) {
+    end_card(ui);
+    ui.add_space(22.0);
 }
 
 pub fn bold(size: f32) -> FontId {
