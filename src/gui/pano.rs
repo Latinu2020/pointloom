@@ -17,7 +17,7 @@ const CUBE: [[[f32; 3]; 3]; 6] = [
 /// Pieces per side of a face: enough that the straight-sided triangles do not bend the picture.
 const N: usize = 16;
 /// Pieces per side in stereo, where each corner also gets its own distance.
-const FINE: usize = 128;
+const FINE: usize = 80;
 /// Half the distance between the eyes (m).
 const EYE: f32 = 0.032;
 /// Distance (m) given to where the scanner saw nothing.
@@ -146,7 +146,10 @@ impl Pano {
                     let a = j * (n + 1) + i;
                     for tri in [[a, a + 1, a + n + 1], [a + 1, a + n + 2, a + n + 1]] {
                         let z = tri.iter().map(|&k| far[k]).sum::<f32>();
-                        if !z.is_nan() {
+                        // those wholly off one side of the picture cost the same as seen ones: leave them out
+                        let at = tri.map(|k| mesh.vertices[k].pos);
+                        let off = at.iter().all(|p| p.x < rect.left()) || at.iter().all(|p| p.x > rect.right()) || at.iter().all(|p| p.y < rect.top()) || at.iter().all(|p| p.y > rect.bottom());
+                        if !z.is_nan() && !off {
                             tris.push((z, face, tri.map(|k| k as u32)));
                         }
                     }
@@ -154,7 +157,7 @@ impl Pano {
             }
         }
         if deep {
-            tris.sort_by(|a, b| b.0.total_cmp(&a.0));
+            tris.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         }
         // one mesh for every run of triangles of the same face
         let mut at = 0;
