@@ -219,7 +219,7 @@ impl Modeller {
     }
 
     /// Picks the whole run of the selected pipe: every pipe joined to it by elbows and tees.
-    fn pick_run(&mut self) {
+    pub fn pick_run(&mut self) {
         let Some(i) = self.selected else { return };
         let run = fit::run_of(&self.members, &self.fittings, i);
         self.group = run.iter().copied().filter(|&j| j != i).collect();
@@ -258,7 +258,7 @@ impl Modeller {
     }
 
     /// Picks the next element after the picked one that needs a look (see `fit::grade`), going round.
-    fn next_to_check(&mut self) {
+    pub fn next_to_check(&mut self) {
         let n = self.members.len();
         let from = self.selected.map_or(0, |i| i + 1);
         match (from..from + n).map(|i| i % n.max(1)).find(|&i| fit::grade(&self.members[i]) > 0) {
@@ -424,6 +424,16 @@ impl Modeller {
         self.inset = None;
     }
 
+    /// Whether anything is picked, whether a second one is too, and whether there is something to undo.
+    pub fn picked(&self) -> (bool, bool, bool) {
+        (self.selected.is_some() || !self.group.is_empty(), self.selected.is_some() && self.second.is_some(), !self.undo.is_empty())
+    }
+
+    /// The switch of the colouring by quality.
+    pub fn quality_colours(&mut self) -> &mut bool {
+        &mut self.by_quality
+    }
+
     /// Takes the detected walls as modelled walls (in the section box, when it is on), leaving out those already there.
     pub fn adopt_walls(&mut self, objects: &[Object], shift: [f64; 3], spacing: f64) {
         let new: Vec<Member> = fit::detected_walls(objects, shift, 0.2, spacing).into_iter().filter(|m| self.mid_inside(m) && !self.members.iter().any(|e| fit::same_wall(m, e))).collect();
@@ -474,7 +484,7 @@ impl Modeller {
     }
 
     /// Joins the selected and the second pipe with an elbow or a tee.
-    fn join(&mut self) {
+    pub fn join(&mut self) {
         let (Some(i), Some(j)) = (self.selected, self.second) else { return };
         let (mut a, mut b) = (self.members[i].clone(), self.members[j].clone());
         match fit::connect(&mut a, &mut b) {
@@ -512,7 +522,7 @@ impl Modeller {
     }
 
     /// Deletes the picked elements together: one undo step.
-    fn delete_picked(&mut self) {
+    pub fn delete_picked(&mut self) {
         let mut all: Vec<usize> = self.group.iter().copied().chain(self.selected).filter(|&i| i < self.members.len()).collect();
         all.sort_unstable();
         all.dedup();
@@ -527,7 +537,7 @@ impl Modeller {
         self.said = tr!(format!("{} elemente șterse. Ctrl+Z le aduce înapoi.", all.len()), format!("{} elements deleted. Ctrl+Z brings them back.", all.len())).into();
     }
 
-    fn back(&mut self) {
+    pub fn back(&mut self) {
         if let Some((m, f)) = self.undo.pop() {
             (self.members, self.fittings) = (m, f);
             self.second = None;

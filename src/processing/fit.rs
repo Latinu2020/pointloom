@@ -794,7 +794,9 @@ pub fn grade(m: &Member) -> u8 {
     let (poor, weak) = match m.role {
         Role::Pipe => (0.25, 0.4),
         Role::Beam | Role::Column => (0.25, 0.35),
-        Role::Wall | Role::Slab => (0.0, 0.0),
+        // a wall seen over little of its face may be furniture, a car or a fence
+        Role::Wall => (0.15, 0.3),
+        Role::Slab => (0.0, 0.0),
     };
     by_rms.max(if m.covered < poor { 2 } else if m.covered < weak { 1 } else { 0 })
 }

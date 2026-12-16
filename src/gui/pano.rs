@@ -16,6 +16,22 @@ const CUBE: [[[f32; 3]; 3]; 6] = [
 ];
 /// Pieces per side of a face: enough that the straight-sided triangles do not bend the picture.
 const N: usize = 16;
+/// Pieces per side in stereo, where each corner also gets its own distance.
+const FINE: usize = 128;
+/// Half the distance between the eyes (m).
+const EYE: f32 = 0.032;
+/// Distance (m) given to where the scanner saw nothing.
+const FAR: f32 = 60.0;
+
+#[derive(Default, Clone, Copy, PartialEq)]
+pub enum Stereo {
+    #[default]
+    Off,
+    /// red-cyan glasses
+    Anaglyph,
+    /// left and right pictures side by side, for a viewer or a phone headset
+    SideBySide,
+}
 
 #[derive(Default)]
 pub struct Pano {
@@ -24,9 +40,30 @@ pub struct Pano {
     /// loaded faces of station `at`
     faces: Vec<egui::TextureHandle>,
     pub open: bool,
+    pub stereo: Stereo,
+    /// distance (m) along each ray for station `at`, per face, on the `FINE` grid; empty when the project has none
+    depth: Vec<Vec<f32>>,
     yaw: f32,
     pitch: f32,
     fov: f32,
+}
+
+/// A `pano_*.dist` file (a square of f32, the distance along each pixel's ray, 0 where nothing was seen) sampled on
+/// the corners of the `FINE` grid.
+fn depths(path: &Path) -> Option<Vec<f32>> {
+    let data = std::fs::read(path).ok()?;
+    let side = ((data.len() / 4) as f64).sqrt() as usize;
+    if side == 0 || side * side * 4 != data.len() {
+        return None;
+    }
+    let at = |i: usize| (i * side / FINE).min(side - 1);
+    Some(
+        (0..=FINE)
+            .flat_map(|j| (0..=FINE).map(move |i| (at(j) * side + at(i)) * 4))
+            .map(|k| f32::from_le_bytes([data[k], data[k + 1], data[k + 2], data[k + 3]]))
+            .map(|d| if d > 0.0 { d.min(FAR) } else { FAR })
+            .collect(),
+    )
 }
 
 /// The station folders of the project `scan` belongs to (`<project>/Index/Grid.pts` has `<project>/pano/panos/<n>`).
@@ -45,6 +82,11 @@ impl Pano {
     pub fn look(&mut self, angles: &str) {
         let mut v = angles.split(',').filter_map(|a| a.parse().ok());
         (self.yaw, self.pitch) = (v.next().unwrap_or(0.0), v.next().unwrap_or(0.0));
+        self.stereo = match v.next() {
+            Some(x) if x == 1.0 => Stereo::Anaglyph,
+            Some(x) if x == 2.0 => Stereo::SideBySide,
+            _ => Stereo::Off,
+        };
         self.open = !self.stations.is_empty();
     }
 
@@ -59,7 +101,77 @@ impl Pano {
             let size = [img.width() as usize, img.height() as usize];
             self.faces.push(ctx.load_texture(format!("pano_{f}"), egui::ColorImage::from_rgb(size, &img), egui::TextureOptions::LINEAR));
         }
+        self.depth = FACES.iter().filter_map(|f| depths(&self.stations[self.at].join(format!("pano_{f}.dist")))).collect();
+        if self.depth.len() != FACES.len() {
+            self.depth.clear();
+        }
         Ok(())
+    }
+
+    pub fn has_depth(&self) -> bool {
+        !self.stations.is_empty() && self.stations.iter().all(|d| FACES.iter().all(|f| d.join(format!("pano_{f}.dist")).is_file()))
+    }
+
+    /// The six faces seen from `eye` (m to the right of the scanner), into `rect`, coloured through `tint`.
+    fn draw(&self, painter: &egui::Painter, rect: Rect, focal: f32, eye: f32, tint: Color32) {
+        let ((sy, cy), (sp, cp)) = (self.yaw.sin_cos(), self.pitch.sin_cos());
+        let ahead = [cp * sy, cp * cy, sp];
+        let right = [cy, -sy, 0.0];
+        let up = [-sp * sy, -sp * cy, cp];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        // from the scanner itself the distances do not matter; from an eye beside it they give the depth
+        let deep = eye != 0.0 && !self.depth.is_empty();
+        let n = if deep { FINE } else { N };
+        // no depth buffer: the triangles are painted far to near
+        let mut tris: Vec<(f32, usize, [u32; 3])> = Vec::new();
+        let mut meshes: Vec<egui::Mesh> = self.faces.iter().map(|t| egui::Mesh::with_texture(t.id())).collect();
+        for (face, ([c, u, v], mesh)) in CUBE.iter().zip(&mut meshes).enumerate() {
+            let mut far = Vec::with_capacity((n + 1) * (n + 1));
+            for j in 0..=n {
+                for i in 0..=n {
+                    let (s, t) = (i as f32 / n as f32, j as f32 / n as f32);
+                    let mut p = [0, 1, 2].map(|k| c[k] + u[k] * (2.0 * s - 1.0) + v[k] * (1.0 - 2.0 * t));
+                    if deep {
+                        let d = self.depth[face][j * (n + 1) + i] / dot(p, p).sqrt();
+                        p = [0, 1, 2].map(|k| p[k] * d - right[k] * eye);
+                    }
+                    let z = dot(p, ahead);
+                    far.push(if z > 0.1 { z } else { f32::NAN });
+                    let z = z.max(0.1);
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rect.center() + vec2(dot(p, right), -dot(p, up)) * focal / z, uv: pos2(s, t), color: tint });
+                }
+            }
+            for j in 0..n {
+                for i in 0..n {
+                    let a = j * (n + 1) + i;
+                    for tri in [[a, a + 1, a + n + 1], [a + 1, a + n + 2, a + n + 1]] {
+                        let z = tri.iter().map(|&k| far[k]).sum::<f32>();
+                        if !z.is_nan() {
+                            tris.push((z, face, tri.map(|k| k as u32)));
+                        }
+                    }
+                }
+            }
+        }
+        if deep {
+            tris.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+        // one mesh for every run of triangles of the same face
+        let mut at = 0;
+        while at < tris.len() {
+            let face = tris[at].1;
+            let run = tris[at..].iter().take_while(|t| t.1 == face).count();
+            let source = &meshes[face];
+            let mut mesh = egui::Mesh::with_texture(source.texture_id);
+            for t in &tris[at..at + run] {
+                for k in t.2 {
+                    mesh.indices.push(mesh.vertices.len() as u32);
+                    mesh.vertices.push(source.vertices[k as usize]);
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+            at += run;
+        }
     }
 
     /// The panorama over the whole of `ui`, with the buttons for the positions. An error message when it cannot be read.
@@ -75,37 +187,22 @@ impl Pano {
         if r.hovered() {
             self.fov = (self.fov - ui.input(|i| i.smooth_scroll_delta.y) * 0.1).clamp(30.0, 110.0);
         }
-        let ((sy, cy), (sp, cp)) = (self.yaw.sin_cos(), self.pitch.sin_cos());
-        let ahead = [cp * sy, cp * cy, sp];
-        let right = [cy, -sy, 0.0];
-        let up = [-sp * sy, -sp * cy, cp];
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::BLACK);
-        for ([c, u, v], tex) in CUBE.iter().zip(&self.faces) {
-            let mut mesh = egui::Mesh::with_texture(tex.id());
-            let mut seen = Vec::new();
-            for j in 0..=N {
-                for i in 0..=N {
-                    let (s, t) = (i as f32 / N as f32, j as f32 / N as f32);
-                    let p = [0, 1, 2].map(|k| c[k] + u[k] * (2.0 * s - 1.0) + v[k] * (1.0 - 2.0 * t));
-                    let z = dot(p, ahead);
-                    seen.push(z > 0.1);
-                    let z = z.max(0.1);
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rect.center() + vec2(dot(p, right), -dot(p, up)) * focal / z, uv: pos2(s, t), color: Color32::WHITE });
+        match self.stereo {
+            Stereo::Off => self.draw(&painter, rect, focal, 0.0, Color32::WHITE),
+            Stereo::Anaglyph => {
+                // red for the left eye, then green and blue for the right one, added on top
+                self.draw(&painter, rect, focal, -EYE, Color32::from_rgb(255, 0, 0));
+                self.draw(&painter, rect, focal, EYE, Color32::from_rgba_premultiplied(0, 255, 255, 0));
+            }
+            Stereo::SideBySide => {
+                let half = vec2(rect.width() / 2.0, rect.height());
+                for (eye, x) in [(-EYE, 0.0), (EYE, half.x)] {
+                    let r = Rect::from_min_size(rect.min + vec2(x, 0.0), half);
+                    self.draw(&ui.painter_at(r), r, focal / 2.0, eye, Color32::WHITE);
                 }
             }
-            for j in 0..N {
-                for i in 0..N {
-                    let a = j * (N + 1) + i;
-                    for tri in [[a, a + 1, a + N + 1], [a + 1, a + N + 2, a + N + 1]] {
-                        if tri.iter().all(|&k| seen[k]) {
-                            mesh.indices.extend(tri.map(|k| k as u32));
-                        }
-                    }
-                }
-            }
-            painter.add(egui::Shape::mesh(mesh));
         }
         let mut go = None;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(rect.width() - 24.0, 30.0))), |ui| {

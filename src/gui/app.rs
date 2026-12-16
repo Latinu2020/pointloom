@@ -21,6 +21,10 @@ enum Tool {
     Select,
 }
 
+/// The bar of tabs and buttons above the window.
+#[path = "ribbon.rs"]
+mod ribbon;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Pipes,
@@ -75,7 +79,8 @@ pub struct App {
     adopt_pending: bool,
     /// the slabs were asked for while the detection was still to run
     slabs_pending: bool,
-    /// stages of a chained extraction still to run: pipes, walls, steel, slabs (taken from the back)
+    /// stages of a chained extraction still to run: pipes, steel, walls, slabs (taken from the back); walls come after
+    /// steel, or the steel search would skip the profiles standing in them
     chain: Vec<Stage>,
     /// how many elements the chain started with
     chain_from: Option<usize>,
@@ -105,6 +110,8 @@ pub struct App {
     /// tests: POINTLOOM_SHOT=<file.ppm> saves a picture of the window when it is idle, then closes it
     shot: Option<(PathBuf, u32)>,
     pano: super::pano::Pano,
+    /// the ribbon tab shown
+    tab: ribbon::Tab,
     frame_ms: Vec<f32>,
     _all: bool,
 }
@@ -122,7 +129,7 @@ impl App {
             params: Params::default(),
             auto_cell: true,
             job: None,
-            message: tr!("Deschide o scanare LAS, LAZ sau E57", "Open a LAS, LAZ or E57 scan").into(),
+            message: tr!("Deschide o scanare LAS, LAZ, E57, RCS…", "Open a LAS, LAZ, E57, RCS… scan").into(),
             failed: false,
             dark: std::env::var_os("POINTLOOM_LIGHT").is_none(),
             scene: Scene {
@@ -169,6 +176,7 @@ impl App {
             renderer: Default::default(),
             shot: std::env::var_os("POINTLOOM_SHOT").map(|p| (p.into(), 0)),
             pano: Default::default(),
+            tab: ribbon::Tab::from_env(),
             frame_ms: Vec::new(),
             // tests: POINTLOOM_ALL=1 loads every point
             _all: std::env::var_os("POINTLOOM_ALL").map(|_| crate::processing::cloud::MAX_POINTS.store(u64::MAX, Ordering::Relaxed)).is_some(),
@@ -375,7 +383,7 @@ impl App {
     }
 
     fn add(&mut self, paths: Vec<PathBuf>) {
-        let is_scan = |p: &Path| p.extension().is_some_and(|e| ["las", "laz", "e57", "pts", "xyz"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let is_scan = |p: &Path| p.extension().is_some_and(|e| ["las", "laz", "e57", "pts", "xyz", "ptx", "ply", "rcs"].iter().any(|x| e.eq_ignore_ascii_case(x)));
         let before = self.files.len();
         for p in paths.into_iter().filter(|p| is_scan(p)) {
             if !self.files.contains(&p) {
@@ -393,7 +401,7 @@ impl App {
     }
 
     fn open(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter(tr!("Scanări LAS, LAZ, E57, PTS, XYZ", "LAS, LAZ, E57, PTS, XYZ scans"), &["las", "laz", "e57", "pts", "xyz"]).pick_files() {
+        if let Some(p) = rfd::FileDialog::new().add_filter(tr!("Scanări (LAS, LAZ, E57, RCS, PTS, XYZ, PTX, PLY)", "Scans (LAS, LAZ, E57, RCS, PTS, XYZ, PTX, PLY)"), &["las", "laz", "e57", "rcs", "pts", "xyz", "ptx", "ply"]).pick_files() {
             self.add(p);
         }
     }
@@ -408,7 +416,7 @@ impl App {
         }
         (self.cloud, self.mesh, self.detection) = (None, None, None);
         (self.want_found, self.shown_found) = (false, false);
-        self.message = tr!("Deschide o scanare LAS, LAZ sau E57", "Open a LAS, LAZ or E57 scan").into();
+        self.message = tr!("Deschide o scanare LAS, LAZ, E57, RCS…", "Open a LAS, LAZ, E57, RCS… scan").into();
     }
 
     fn build(&mut self) {
@@ -475,7 +483,7 @@ impl App {
         if self.cloud.is_none() || self.job.is_some() {
             return;
         }
-        self.chain = vec![Stage::Slabs, Stage::Steel, Stage::Walls, Stage::Pipes];
+        self.chain = vec![Stage::Slabs, Stage::Walls, Stage::Steel, Stage::Pipes];
         self.chain_from = Some(self.model.members.len());
         self.chain_next();
     }
@@ -498,7 +506,7 @@ impl App {
                     let roles: Vec<String> = self.model.members.iter().map(|m| format!("{:?} {} {:.2}", m.role, m.item.name, m.length)).collect();
                     let _ = std::fs::write(out, format!("{n} new, {} fittings\n{}\n", self.model.fittings.len(), roles.join("\n")));
                 }
-                self.message = tr!(format!("Gata: {n} elemente noi (țevi, pereți, oțel, plăci).{note} Verifică-le și corectează."), format!("Done: {n} new elements (pipes, walls, steel, slabs).{note} Check them and correct.")).into();
+                self.message = tr!(format!("Gata: {n} elemente noi (țevi, oțel, pereți, plăci).{note} Verifică-le și corectează."), format!("Done: {n} new elements (pipes, steel, walls, slabs).{note} Check them and correct.")).into();
             }
             return;
         };
@@ -728,89 +736,6 @@ impl App {
     }
 
     // ------------------------------------------------------------ panels
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        let p = self.pal();
-        egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(p.bar).inner_margin(egui::Margin::symmetric(14.0, 8.0))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::POLYGON).size(21.0).color(p.accent));
-                ui.label(RichText::new("Pointloom").font(bold(16.0)));
-                ui.add_space(10.0);
-                if ui.button(tr!(format!("{}  Deschide scanare", icon::FOLDER_OPEN), format!("{}  Open scan", icon::FOLDER_OPEN))).on_hover_text("Ctrl+O").clicked() {
-                    self.open();
-                }
-                ui.add_enabled_ui(self.job.is_none(), |ui| {
-                    ui.menu_button(tr!(format!("{}  Proiect", icon::FLOPPY_DISK), format!("{}  Project", icon::FLOPPY_DISK)), |ui| {
-                        if ui.add_enabled(self.cloud.is_some(), egui::Button::new(tr!("Salvează proiectul…", "Save the project…")).shortcut_text("Ctrl+S")).clicked() {
-                            ui.close_menu();
-                            self.save_project();
-                        }
-                        if ui.button(tr!("Deschide proiect…", "Open a project…")).clicked() {
-                            ui.close_menu();
-                            self.open_project();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new(tr!("Lucrul se salvează singur la fiecare schimbare\nși revine când redeschizi aceeași scanare.", "Your work saves itself on every change\nand comes back when you open the same scan.")).size(12.0).color(p.dim));
-                    });
-                });
-                ui.add_enabled_ui((self.mesh.is_some() || self.detection.is_some() || !self.model.members.is_empty()) && self.job.is_none(), |ui| {
-                    ui.menu_button(tr!(format!("{}  Exportă", icon::EXPORT), format!("{}  Export", icon::EXPORT)), |ui| {
-                        for (ext, what) in [("obj", tr!("OBJ  ·  Blender, 3ds Max, ReCap", "OBJ  ·  Blender, 3ds Max, ReCap")), ("ply", "PLY  ·  MeshLab, CloudCompare"), ("stl", tr!("STL  ·  imprimare 3D, CAD", "STL  ·  3D printing, CAD"))] {
-                            if ui.add_enabled(self.mesh.is_some(), egui::Button::new(what)).clicked() {
-                                ui.close_menu();
-                                self.save(ext);
-                            }
-                        }
-                        ui.separator();
-                        if ui.add_enabled(self.detection.is_some(), egui::Button::new(tr!("DXF  ·  pereți, planșee, țevi (AutoCAD, Revit)", "DXF  ·  walls, floors, pipes (AutoCAD, Revit)"))).clicked() {
-                            ui.close_menu();
-                            self.save_dxf();
-                        }
-                        if ui.add_enabled(self.detection.is_some() || !self.model.members.is_empty(), egui::Button::new(tr!("IFC  ·  model BIM (Revit, ArchiCAD)", "IFC  ·  BIM model (Revit, ArchiCAD)"))).clicked() {
-                            ui.close_menu();
-                            self.save_ifc();
-                        }
-                        if ui.add_enabled(!self.model.members.is_empty(), egui::Button::new(tr!("Revit  ·  elemente native, cu script Dynamo", "Revit  ·  native elements, with a Dynamo script"))).on_hover_text(tr!("Țevi, coturi, teuri, grinzi și stâlpi modelați de tine, ca elemente Revit editabile. Scriptul Dynamo se salvează lângă fișier.", "Pipes, elbows, tees, beams and columns you modelled, as editable Revit elements. The Dynamo script is saved beside the file.")).clicked() {
-                            ui.close_menu();
-                            self.save_revit();
-                        }
-                    });
-                });
-                if let Some(link) = self.revit_link.clone() {
-                    let ready = !self.model.members.is_empty() && self.job.is_none();
-                    let b = egui::Button::new(RichText::new(tr!(format!("{}  Trimite în Revit", icon::PAPER_PLANE_TILT), format!("{}  Send to Revit", icon::PAPER_PLANE_TILT))).color(if ready { p.on_accent } else { p.dim })).fill(if ready { p.accent } else { p.field });
-                    let tip = tr!("Legat de Revit: elementele modelate se trimit singure la fiecare schimbare. În Revit apasă Pointloom › Import.", "Linked to Revit: the modelled elements are sent on every change. In Revit press Pointloom › Import.");
-                    if ui.add_enabled(ready, b).on_hover_text(tip).on_disabled_hover_text(tr!("Modelează întâi elemente (fila Modelare).", "Model some elements first (Modelling tab).")).clicked() {
-                        self.message = match self.revit_files(&link) {
-                            Ok(_) => tr!(format!("Trimis în Revit: {} elemente. În Revit apasă Pointloom › Importă.", self.model.members.len()), format!("Sent to Revit: {} elements. In Revit press Pointloom › Import.", self.model.members.len())),
-                            Err(e) => e,
-                        };
-                    }
-                }
-                ui.add_space(10.0);
-                // Model 3D, Contours, Modelling: the last two share the plan view
-                for (tab, name) in [(0, "Model 3D"), (1, tr!("Contururi", "Contours")), (2, tr!("Modelare", "Modelling"))] {
-                    let now = if self.modelling { 2 } else if self.contours { 1 } else { 0 };
-                    let b = egui::Button::new(RichText::new(name).color(if now == tab { p.on_accent } else { p.text })).fill(if now == tab { p.accent } else { p.field });
-                    if ui.add(b).clicked() {
-                        self.contours = tab == 1;
-                        self.modelling = tab == 2;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let i = if self.dark { icon::SUN } else { icon::MOON };
-                    if ui.button(i).on_hover_text(tr!("Temă deschisă / închisă", "Light / dark theme")).clicked() {
-                        self.dark = !self.dark;
-                        self.set_theme(ctx);
-                    }
-                    let en = crate::i18n::english();
-                    if ui.button(if en { "EN" } else { "RO" }).on_hover_text(tr!("Limba: română / engleză", "Language: English / Romanian")).clicked() {
-                        crate::i18n::set_english(!en);
-                    }
-                });
-            });
-        });
-    }
-
     fn status_bar(&mut self, ctx: &egui::Context) {
         let p = self.pal();
         egui::TopBottomPanel::bottom("status").frame(egui::Frame::none().fill(p.bar).inner_margin(egui::Margin::symmetric(14.0, 5.0))).show(ctx, |ui| {
@@ -1270,7 +1195,7 @@ impl App {
                 }
                 ui.label(RichText::new(icon::CUBE_FOCUS).size(64.0).color(p.accent));
                 ui.add_space(6.0);
-                ui.label(RichText::new(tr!("Trage aici o scanare LAS, LAZ sau E57", "Drop a LAS, LAZ or E57 scan here")).font(bold(18.0)));
+                ui.label(RichText::new(tr!("Trage aici o scanare LAS, LAZ, E57, RCS…", "Drop a LAS, LAZ, E57, RCS… scan here")).font(bold(18.0)));
                 ui.label(RichText::new(tr!("sau mai multe fișiere ale aceluiași obiect", "or several files of the same object")).color(p.dim));
                 ui.add_space(10.0);
                 let b = egui::Button::new(RichText::new(tr!(format!("{}  Alege fișiere", icon::FOLDER_OPEN), format!("{}  Choose files", icon::FOLDER_OPEN))).color(p.on_accent)).fill(p.accent);

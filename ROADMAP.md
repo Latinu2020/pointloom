@@ -4,7 +4,8 @@ Ideas in rough order of priority. Nothing here is promised for a date.
 
 ## Next
 
-- **Import RCS (Autodesk ReCap).** Read `.rcs` scans directly. The [EPCC](https://github.com/EPCCdev/EPCC) converter (Apache-2.0) already reads them, so its reader can be reused with credit. Needs a real `.rcs` file to test with. Until then: export from ReCap as E57 or LAS, or convert with EPCC.
+- Door and window openings in walls.
+- Measure and place elements from inside a panorama.
 
 ## Later
 
