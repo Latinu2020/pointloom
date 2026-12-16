@@ -172,6 +172,144 @@ pub fn fine_pipe(cloud: &Cloud, m: &mut Member, keep: &(dyn Fn(&[f32; 3]) -> boo
     true
 }
 
+/// Fits the faces of a wall or a slab to the points near them: each face's offset by a robust line (a wall may also
+/// turn a little about its middle), the thickness when both faces are seen. True when `m` became better.
+/// A wall seen from one side only is detected with its face on its middle line: finds the face in the points and puts
+/// the wall behind it, on the side where there are fewer points (the scanner cannot see behind the face).
+fn seat_wall(cloud: &Cloud, m: &Member, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Option<Member> {
+    let Section::Rect { w, h } = m.item.sec else { return None };
+    let (a, x) = (Vector3::from(m.axis), Vector3::from(m.xdir));
+    let n = a.cross(&x).normalize();
+    let mut wide = m.clone();
+    wide.item.sec = Section::Rect { w, h: h + 1.0 };
+    let [lo, hi] = bounds(&wide);
+    let reach = h / 2.0 + 0.45;
+    let d: Vec<f64> = cloud
+        .near_box(lo, hi)
+        .into_iter()
+        .flatten()
+        .filter(|p| keep(&p.pos))
+        .filter_map(|p| {
+            let q = Vector3::from(p.pos.map(|c| c as f64)) - Vector3::from(m.start);
+            let t = q.dot(&a);
+            (t > 0.0 && t < m.length && q.dot(&x).abs() < w / 2.0).then(|| q.dot(&n)).filter(|d| d.abs() < reach)
+        })
+        .collect();
+    let bins = ((2.0 * reach) * 100.0) as usize + 1;
+    let mut count = vec![0usize; bins];
+    for v in &d {
+        count[((v + reach) * 100.0) as usize] += 1;
+    }
+    let (peak, most) = count.iter().enumerate().max_by_key(|c| *c.1).map(|(i, &c)| (i as f64 / 100.0 - reach + 0.005, c))?;
+    let at = |c: f64| d.iter().filter(|v| (**v - c).abs() < 0.02).count();
+    // already on a face of the model, or no clear face
+    if most < 100 || peak.abs() > h / 2.0 - 0.03 || at(h / 2.0).max(at(-h / 2.0)) * 2 > at(peak) {
+        return None;
+    }
+    let side = |s: f64| d.iter().filter(|v| (**v - peak) * s > 0.05 && (**v - peak) * s < 0.4).count();
+    let behind = if side(1.0) < side(-1.0) { 1.0 } else { -1.0 };
+    let mut new = m.clone();
+    new.start = (Vector3::from(m.start) + n * (peak + behind * h / 2.0)).into();
+    Some(new)
+}
+
+pub fn fine_plane(cloud: &Cloud, out: &mut Member, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> bool {
+    let m = &*out;
+    let Section::Rect { w, h } = m.item.sec else { return false };
+    let wall = m.role == Role::Wall;
+    if !wall && m.role != Role::Slab {
+        return false;
+    }
+    let old = m.clone();
+    let seated = if wall { seat_wall(cloud, m, keep) } else { None };
+    // the points near the element as it was and as it is now: both fits are judged on the same ones
+    let mut all: Vec<[f64; 3]> = near(cloud, m, keep).into_iter().map(|p| p.0).collect();
+    if let Some(s) = &seated {
+        all.extend(near(cloud, s, keep).into_iter().map(|p| p.0).filter(|p| distance(m, *p).map_or(true, |d| d.abs() > GATE)));
+    }
+    let m = &mut seated.clone().unwrap_or_else(|| m.clone());
+    if all.len() < 200 {
+        return false;
+    }
+    let start = Vector3::from(m.start);
+    // the face normal and the direction along the face that a wall may turn in
+    let (n, along) = if wall { (Vector3::from(m.axis).cross(&Vector3::from(m.xdir)).normalize(), Vector3::from(m.xdir)) } else { (Vector3::z(), Vector3::from(m.axis)) };
+    let step = (all.len() / 60_000).max(1);
+    let pts: Vec<(f64, f64)> = all.iter().step_by(step).map(|&p| {
+        let q = Vector3::from(p) - start;
+        (q.dot(&n), q.dot(&along))
+    }).collect();
+    // per side (+n, -n): the face's offset a and slope b, e = a + b t
+    let mut fits = [None, None];
+    for (k, sign) in [1.0, -1.0].into_iter().enumerate() {
+        let (mut a, mut b, mut window) = (0.0, 0.0, GATE);
+        let mut ok = false;
+        for _ in 0..20 {
+            let (mut s, mut st, mut stt, mut se, mut ste, mut count) = (0.0, 0.0, 0.0, 0.0, 0.0, 0usize);
+            let mut off = Vec::new();
+            for &(d, t) in &pts {
+                if d * sign <= 0.0 {
+                    continue;
+                }
+                let e = d * sign - h / 2.0 - (a + b * t);
+                if e.abs() >= window {
+                    continue;
+                }
+                let wt = (1.0 - (e / window).powi(2)).powi(2);
+                let e = e + a + b * t;
+                (s, st, stt, se, ste) = (s + wt, st + wt * t, stt + wt * t * t, se + wt * e, ste + wt * e * t);
+                off.push((d * sign - h / 2.0 - (a + b * t)).abs());
+                count += 1;
+            }
+            if count < 100 || s <= 0.0 {
+                ok = false;
+                break;
+            }
+            let den = s * stt - st * st;
+            if wall && den > 1e-9 * s * s {
+                b = (s * ste - st * se) / den;
+                a = (se - b * st) / s;
+            } else {
+                (a, b) = (se / s, 0.0);
+            }
+            let mid = off.len() / 2;
+            let spread = 1.4826 * *off.select_nth_unstable_by(mid, f64::total_cmp).1;
+            window = (window * 0.8).max(3.0 * spread).clamp(0.006, GATE);
+            ok = true;
+        }
+        if ok {
+            fits[k] = Some((a, b));
+        }
+    }
+    let (shift, thick, slope) = match fits {
+        [Some(p), Some(q)] => ((p.0 - q.0) / 2.0, h + p.0 + q.0, (p.1 - q.1) / 2.0),
+        [Some(p), None] => (p.0, h, p.1),
+        [None, Some(q)] => (-q.0, h, -q.1),
+        [None, None] => (0.0, h, 0.0),
+    };
+    // more than a few centimetres or a degree is not the same element
+    let (shift, thick, slope) = if shift.abs() > 0.04 || slope.abs() > 1f64.to_radians().tan() || thick < 0.05 || (thick - h).abs() > 0.05 { (0.0, h, 0.0) } else { (shift, thick, slope) };
+    let mut new = m.clone();
+    new.start = (start + n * shift).into();
+    if let Section::Rect { .. } = new.item.sec {
+        new.item.sec = Section::Rect { w, h: thick };
+    }
+    if wall && slope != 0.0 {
+        // turn about the wall's middle, round the vertical, so the face follows the slope
+        let x = (Vector3::from(m.xdir) + n * slope).normalize();
+        new.xdir = x.into();
+    }
+    if capped_rms(&new, &all) >= capped_rms(&old, &all) {
+        return false;
+    }
+    if (thick - h).abs() > 0.001 {
+        let base = m.item.name.split_whitespace().next().unwrap_or("").to_string();
+        new.item.name = format!("{base} {:.0} cm", thick * 100.0);
+    }
+    *out = new;
+    true
+}
+
 /// The deviation of the points of one element.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Dev {
@@ -318,6 +456,40 @@ mod tests {
         pushed.start[1] += 0.01;
         assert!(keeps_fit(&cloud, &m, &cut, &|_| true) && !keeps_fit(&cloud, &m, &pushed, &|_| true));
         assert_eq!(map(&cloud, &[m]).points.len(), cloud.points.len());
+    }
+
+    #[test]
+    fn a_wall_off_by_centimetres_and_turned_is_fitted_to_both_faces() {
+        // a wall 4 m long, 3 m high, 0.25 thick along x, both faces scanned with 2 mm of noise
+        let at = |x: f64, y: f64, z: f64| Pt { pos: [x as f32, y as f32, z as f32], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] };
+        let mut points = Vec::new();
+        for i in 0..40_000 {
+            let (x, z) = ((i % 200) as f64 * 0.02 - 2.0, (i / 200 % 100) as f64 * 0.03);
+            let side = if i % 2 == 0 { 0.125 } else { -0.125 };
+            points.push(at(x, side + noise(i + 1, 0.002), z));
+        }
+        let cloud = Cloud::from_points(points);
+        // modelled 20 cm thick, 15 mm to the side, turned half a degree
+        let turn = 0.5f64.to_radians();
+        let mut m = Member { role: Role::Wall, item: Item { name: "Wall 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 0.015, 0.0], axis: [0.0, 0.0, 1.0], xdir: [turn.cos(), turn.sin(), 0.0], length: 3.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        assert!(fine_plane(&cloud, &mut m, &|_| true));
+        let Section::Rect { h, .. } = m.item.sec else { panic!() };
+        assert!(m.start[1].abs() < 0.001 && (h - 0.25).abs() < 0.002 && m.xdir[1].abs() < 0.0005, "{:?} {h} {:?}", m.start, m.xdir);
+        assert_eq!(m.item.name, "Wall 25 cm");
+        assert!(deviation(&cloud, &m, &|_| true).within5 > 0.95);
+    }
+
+    #[test]
+    fn a_wall_seen_from_one_side_goes_behind_its_face() {
+        // the face at y = 0; the scanner's side (+y) has things standing in front of it
+        let at = |x: f64, y: f64, z: f64| Pt { pos: [x as f32, y as f32, z as f32], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] };
+        let mut points: Vec<Pt> = (0..20_000).map(|i| at((i % 200) as f64 * 0.02 - 2.0, noise(i + 1, 0.002), (i / 200) as f64 * 0.03)).collect();
+        points.extend((0..3000).map(|i| at((i % 100) as f64 * 0.04 - 2.0, 0.15 + (i / 100) as f64 * 0.01, 0.5)));
+        let cloud = Cloud::from_points(points);
+        let mut m = Member { role: Role::Wall, item: Item { name: "Wall 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: 3.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        assert!(fine_plane(&cloud, &mut m, &|_| true));
+        // xdir along +x and the axis up: the normal is -y... the face sits 10 cm from the middle, on the empty side
+        assert!((m.start[1] + 0.1).abs() < 0.002, "{:?}", m.start);
     }
 
     #[test]

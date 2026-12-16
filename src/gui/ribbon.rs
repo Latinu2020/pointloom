@@ -249,7 +249,7 @@ impl App {
         });
         let has = !self.model.members.is_empty() && self.cloud.is_some();
         group(ui, p, tr!("Precizie (LOA)", "Accuracy (LOA)"), |ui| {
-            if big(ui, p, icon::TARGET, tr!("Potrivire fină", "Fine fit"), tr!("Potrivește din nou țevile pe toate punctele lor", "Fits the pipes again on all their points"), idle && has && self.model.pipes() > 0, false) {
+            if big(ui, p, icon::TARGET, tr!("Potrivire fină", "Fine fit"), tr!("Potrivește țevile, pereții și plăcile pe toate punctele lor", "Fits pipes, walls and slabs on all their points"), idle && has, false) {
                 if let Some(c) = self.cloud.clone() {
                     self.model.fine_fit(&c);
                     if self.map {

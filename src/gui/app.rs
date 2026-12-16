@@ -498,6 +498,7 @@ impl App {
             if let Some(from) = self.chain_from.take() {
                 // with everything found: onto the building's axes, then the fittings
                 if let Some(cloud) = self.cloud.clone() {
+                    self.model.fine_fit(&cloud);
                     self.model.align(&cloud);
                 }
                 self.model.auto_join(self.cloud.clone().as_deref());

@@ -434,13 +434,22 @@ impl Modeller {
         &mut self.by_quality
     }
 
-    /// Fits every pipe that is in no fitting finely on its points.
+    /// Fits every pipe that is in no fitting, every wall and every slab finely on its points.
     pub fn fine_fit(&mut self, cloud: &Cloud) {
         let inside = self.batch().keep();
         let ports: Vec<[f64; 3]> = self.fittings.iter().flat_map(fit::ports).collect();
         let mut members = self.members.clone();
         let (mut better, mut joined) = (0, 0);
-        for m in members.iter_mut().filter(|m| m.role == Role::Pipe) {
+        for m in members.iter_mut() {
+            if matches!(m.role, Role::Wall | Role::Slab) {
+                if crate::processing::loa::fine_plane(cloud, m, &inside) {
+                    better += 1;
+                }
+                continue;
+            }
+            if m.role != Role::Pipe {
+                continue;
+            }
             if ports.iter().any(|&p| fit::ends_at(m, p)) {
                 joined += 1;
             } else if crate::processing::loa::fine_pipe(cloud, m, &inside) {
@@ -453,7 +462,7 @@ impl Modeller {
             self.members = members;
             self.inset = None;
         }
-        self.said = tr!(format!("{better} țevi potrivite mai fin; {joined} cu racorduri au rămas cum erau."), format!("{better} pipes fitted more finely; {joined} with fittings left as they were.")).into();
+        self.said = tr!(format!("{better} elemente potrivite mai fin; {joined} țevi cu racorduri au rămas cum erau."), format!("{better} elements fitted more finely; {joined} pipes with fittings left as they were.")).into();
     }
 
     /// Takes the detected walls as modelled walls (in the section box, when it is on), leaving out those already there.
