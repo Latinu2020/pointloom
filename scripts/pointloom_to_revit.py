@@ -271,6 +271,8 @@ try:
                 pipe = Pipe.Create(doc, system.Id, pipe_type.Id, level.Id, pt(p["a"], shift), pt(p["b"], shift))
                 # Revit's diameter is the NOMINAL size (DN); the file also has the outer diameter for non-DN pipes
                 pipe.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(p["nominal"] / 304.8)
+                # Revit takes the outer diameter from its own size table, so the one measured on the scan is noted
+                pipe.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS).Set("Pointloom: outer diameter %d mm" % round(p["outer"]))
                 made[i] = pipe
             except Exception as e:
                 report.append("pipe %d (%s) not created: %s" % (i, p["name"], e))

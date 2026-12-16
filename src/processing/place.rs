@@ -398,7 +398,24 @@ pub fn slabs(cloud: &Cloud, at: &[[f64; 3]], tol: f64, thick: f64, existing: &[M
         measure_thickness(cloud, &mut m, keep);
         found.push(m);
     }
+    thin_overlapping(&mut found);
     found
+}
+
+/// Two slabs side by side at a small step would overlap where their outlines meet: the upper one is made no thicker
+/// than the step.
+fn thin_overlapping(slabs: &mut [Member]) {
+    let plans: Vec<(f64, HashSet<(i64, i64)>)> = slabs.iter().map(plan_cells).collect();
+    for (i, m) in slabs.iter_mut().enumerate() {
+        let Section::Rect { w, h } = m.item.sec else { continue };
+        let (top, cells) = &plans[i];
+        let step = plans.iter().filter(|(below, _)| top - below > 0.05 && top - below < h).filter(|(_, o)| cells.iter().any(|c| (-1..=1).any(|a| (-1..=1).any(|b| o.contains(&(c.0 + a, c.1 + b)))))).map(|(below, _)| top - below).fold(h, f64::min);
+        if step < h {
+            let down = (step * 100.0).floor();
+            m.item = Item { name: format!("{} {down} cm", tr!("Placă", "Slab")), sec: Section::Rect { w, h: down / 100.0 } };
+            m.start[2] = top - down / 200.0;
+        }
+    }
 }
 
 /// Takes a slab's thickness from the scan when it shows the underside: the highest level 10 to 60 cm below the top
@@ -544,6 +561,18 @@ mod tests {
         assert_eq!(made.len(), 1);
         let Section::Rect { h, .. } = made[0].item.sec else { panic!() };
         assert!((h - 0.27).abs() < 0.015 && (made[0].start[2] + h / 2.0 - 1.0).abs() < 0.015, "{h} {}", made[0].start[2]);
+    }
+
+    #[test]
+    fn two_slabs_at_a_small_step_do_not_overlap() {
+        // two 3 x 3 m floors side by side, 18 cm apart in height
+        let points = (0..300).flat_map(|i| (0..150).map(move |j| crate::processing::cloud::Pt { pos: [i as f32 * 0.02, j as f32 * 0.02, if i < 150 { 1.0 } else { 1.18 }], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] })).collect();
+        let cloud = Cloud::from_points(points);
+        let made = slabs(&cloud, &[[1.0, 1.0, 1.0], [5.0, 1.0, 1.18]], 0.01, 0.2, &[], &|_| true, &AtomicBool::new(false));
+        assert_eq!(made.len(), 2);
+        let upper = made.iter().max_by(|a, b| a.start[2].total_cmp(&b.start[2])).unwrap();
+        let Section::Rect { h, .. } = upper.item.sec else { panic!() };
+        assert!(h <= 0.18 && h > 0.15 && (upper.start[2] + h / 2.0 - 1.18).abs() < 0.015, "{h} {}", upper.start[2]);
     }
 
     #[test]
