@@ -192,6 +192,16 @@ impl Pano {
             let size = [img.width() as usize, img.height() as usize];
             self.faces.push(ctx.load_texture(format!("pano_{f}"), egui::ColorImage::from_rgb(size, &img), egui::TextureOptions::LINEAR));
         }
+        self.load_depths();
+        self.depth = FACES.iter().enumerate().filter_map(|(k, f)| depths(&self.stations[self.at].join(format!("pano_{f}.dist")), k)).collect();
+        if self.depth.len() != FACES.len() {
+            self.depth.clear();
+        }
+        Ok(())
+    }
+
+    /// The station's position and the full distance files of its faces, for the points a click hits.
+    fn load_depths(&mut self) {
         let pos = std::fs::read(self.stations[self.at].join("pos")).unwrap_or_default();
         if pos.len() == 24 {
             self.pos = std::array::from_fn(|k| f64::from_le_bytes(std::array::from_fn(|b| pos[k * 8 + b])));
@@ -201,11 +211,6 @@ impl Pano {
             .map(|f| std::fs::read(self.stations[self.at].join(format!("pano_{f}.dist"))).unwrap_or_default().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
             .collect();
         self.marks.clear();
-        self.depth = FACES.iter().enumerate().filter_map(|(k, f)| depths(&self.stations[self.at].join(format!("pano_{f}.dist")), k)).collect();
-        if self.depth.len() != FACES.len() {
-            self.depth.clear();
-        }
-        Ok(())
     }
 
     pub fn has_depth(&self) -> bool {
@@ -432,5 +437,35 @@ mod tests {
         let y = f64::from_le_bytes(data[end + 8..end + 16].try_into().unwrap());
         assert!((y - 22.0).abs() < 1e-9, "{y}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// POINTLOOM_SCAN=<scan with panoramas>: rays from each station land on scan points, as clicks in the panorama do.
+    #[test]
+    #[ignore]
+    fn real_scan_clicks_land_on_the_scan() {
+        let Ok(scan) = std::env::var("POINTLOOM_SCAN") else { return };
+        let scan = std::path::PathBuf::from(scan);
+        let cloud = crate::processing::Cloud::load(&[scan.clone()], &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+        let mut pano = Pano::new(&[scan]);
+        for at in 0..pano.count() {
+            pano.at = at;
+            pano.load_depths();
+            let mut gaps = Vec::new();
+            for i in 0..24 {
+                for j in -4..=4 {
+                    let (yaw, pitch) = (i as f32 * std::f32::consts::TAU / 24.0, j as f32 * 0.3);
+                    let dir = [pitch.cos() * yaw.sin(), pitch.cos() * yaw.cos(), pitch.sin()];
+                    let Some(p) = pano.hit(dir) else { continue };
+                    let q = [0, 1, 2].map(|k| (p[k] - cloud.origin[k]) as f32);
+                    let near = cloud.near_box(q.map(|c| c - 0.1), q.map(|c| c + 0.1));
+                    let d = near.iter().flat_map(|c| c.iter()).map(|t| (0..3).map(|k| (t.pos[k] - q[k]).powi(2)).sum::<f32>().sqrt()).fold(f32::INFINITY, f32::min);
+                    gaps.push(d);
+                }
+            }
+            gaps.sort_by(|a, b| a.total_cmp(b));
+            let share = |mm: f32| gaps.iter().filter(|g| **g < mm / 1000.0).count() as f32 / gaps.len().max(1) as f32;
+            println!("station {at}: {} rays, median {:.1} mm, within 2 cm {:.0} %, within 5 cm {:.0} %", gaps.len(), gaps[gaps.len() / 2] * 1000.0, share(20.0) * 100.0, share(50.0) * 100.0);
+            assert!(gaps[gaps.len() / 2] < 0.03, "median {}", gaps[gaps.len() / 2]);
+        }
     }
 }
