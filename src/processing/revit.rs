@@ -135,6 +135,13 @@ pub fn write(members: &[Member], fittings: &[Fitting], origin: P3) -> (String, V
                 let Section::Rect { w: len, h: thick } = m.item.sec else { continue };
                 let (a, b) = ([0, 1, 2].map(|k| m.start[k] - m.xdir[k] * len / 2.0), [0, 1, 2].map(|k| m.start[k] + m.xdir[k] * len / 2.0));
                 out += &format!("wall\t{i}\t{name}\t{:.1}\t{:.4}\t{}\t{}\n", thick * 1000.0, m.length, at(a), at(b));
+                // a door or window: its low and high corners on the wall's middle line
+                for o in super::openings::rects(m) {
+                    let [lo, hi] = o;
+                    let on = |q: [f64; 2]| [0, 1, 2].map(|k| m.start[k] + m.axis[k] * q[0] + m.xdir[k] * q[1]);
+                    let kind = if super::openings::is_door(&o) { "door" } else { "window" };
+                    out += &format!("opening\t{i}\t{kind}\t{}\t{}\n", at(on(lo)), at(on(hi)));
+                }
             }
             // a slab lies along its axis (length) and across xdir (width), its start in the middle of the thickness
             Role::Slab => {
@@ -200,11 +207,15 @@ mod tests {
         use crate::processing::catalog::{Item, Section};
         let wall = Member { role: Role::Wall, item: Item { name: "Wall 200".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [2.0, 1.0, 0.0], axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: 3.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
         let slab = Member { role: Role::Slab, item: Item { name: "Slab 20 cm".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [0.0, 2.0, -0.1], axis: [1.0, 0.0, 0.0], xdir: [0.0, -1.0, 0.0], length: 5.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
-        let (text, notes) = write(&[wall, slab.clone()], &[], [0.0; 3]);
+        let (text, notes) = write(&[wall.clone(), slab.clone()], &[], [0.0; 3]);
         assert!(notes.is_empty(), "{notes:?}");
         let rows: Vec<&str> = text.lines().collect();
         // the wall's line runs 2 m either side of its middle at the base, 3 m high, 200 mm thick
         assert_eq!(rows[2], "wall\t0\tWall 200\t200.0\t3.0000\t0.00000\t1.00000\t0.00000\t4.00000\t1.00000\t0.00000");
+        // a door 1 m wide from 0.5 m past the middle: its corners on the middle line
+        let door = Member { outline: vec![vec![[0.0, 0.5], [0.0, 1.5], [2.1, 1.5], [2.1, 0.5]]], ..wall.clone() };
+        let (text, _) = write(&[door], &[], [0.0; 3]);
+        assert!(text.contains("opening\t0\tdoor\t2.50000\t1.00000\t0.00000\t3.50000\t1.00000\t2.10000\n"), "{text}");
         // the slab's top outline is 0.1 m above its start, 5 m long and 4 m wide
         // an L-shaped floor also gets its outline, at the top, in the slab's own axes from its start
         let l = Member { outline: vec![vec![[0.0, -2.0], [5.0, -2.0], [5.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]], ..slab.clone() };

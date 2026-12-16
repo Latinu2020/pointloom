@@ -439,11 +439,18 @@ impl Modeller {
         let inside = self.batch().keep();
         let ports: Vec<[f64; 3]> = self.fittings.iter().flat_map(fit::ports).collect();
         let mut members = self.members.clone();
-        let (mut better, mut joined) = (0, 0);
+        let (mut better, mut joined, mut holes) = (0, 0, 0);
         for m in members.iter_mut() {
             if matches!(m.role, Role::Wall | Role::Slab) {
                 if crate::processing::loa::fine_plane(cloud, m, &inside) {
                     better += 1;
+                }
+                // doors and windows, where the wall now stands
+                if m.role == Role::Wall {
+                    let found = crate::processing::openings::find(cloud, m, &inside);
+                    holes += found.len();
+                    better += usize::from(found != m.outline);
+                    m.outline = found;
                 }
                 continue;
             }
@@ -462,7 +469,7 @@ impl Modeller {
             self.members = members;
             self.inset = None;
         }
-        self.said = tr!(format!("{better} elemente potrivite mai fin; {joined} țevi cu racorduri au rămas cum erau."), format!("{better} elements fitted more finely; {joined} pipes with fittings left as they were.")).into();
+        self.said = tr!(format!("{better} elemente potrivite mai fin, {holes} goluri de uși și ferestre; {joined} țevi cu racorduri au rămas cum erau."), format!("{better} elements fitted more finely, {holes} door and window openings; {joined} pipes with fittings left as they were.")).into();
     }
 
     /// Takes the detected walls as modelled walls (in the section box, when it is on), leaving out those already there.
@@ -743,51 +750,54 @@ impl Modeller {
                     _ => STEEL,
                 }
             };
-            // a floor with its own outline: a flat polygon, its top face at start + half the thickness
-            if let (Role::Slab, Section::Rect { h: thick, .. }) = (m.role, m.item.sec) {
-                if m.outline.first().is_some_and(|r| r.len() >= 3) {
-                    let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
-                    let top = |q: [f64; 2], dz: f64| Vector3::from(m.start) + a * q[0] + x * q[1] + Vector3::new(0.0, 0.0, thick / 2.0 + dz);
-                    let mut put = |p: Vector3<f64>, n: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], rgba: [rgb[0], rgb[1], rgb[2], 255] });
-                    let o = &keyhole(&m.outline);
-                    for tri in fill(o) {
+            // a wall with openings is drawn as the boxes around them
+            for m in &crate::processing::openings::pieces(m) {
+                // a floor with its own outline: a flat polygon, its top face at start + half the thickness
+                if let (Role::Slab, Section::Rect { h: thick, .. }) = (m.role, m.item.sec) {
+                    if m.outline.first().is_some_and(|r| r.len() >= 3) {
+                        let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
+                        let top = |q: [f64; 2], dz: f64| Vector3::from(m.start) + a * q[0] + x * q[1] + Vector3::new(0.0, 0.0, thick / 2.0 + dz);
+                        let mut put = |p: Vector3<f64>, n: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], rgba: [rgb[0], rgb[1], rgb[2], 255] });
+                        let o = &keyhole(&m.outline);
+                        for tri in fill(o) {
+                            for k in tri {
+                                put(top(o[k], 0.0), Vector3::z());
+                            }
+                            for k in tri.into_iter().rev() {
+                                put(top(o[k], -thick), -Vector3::z());
+                            }
+                        }
+                        // the walls of the slab: round every ring, the outside and the holes
+                        for (q0, q1) in m.outline.iter().flat_map(|ring| ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))) {
+                            let n = (a * (q1[0] - q0[0]) + x * (q1[1] - q0[1])).cross(&Vector3::z()).try_normalize(1e-12).unwrap_or(Vector3::z());
+                            for (q, dz) in [(q0, 0.0), (q1, -thick), (q1, 0.0), (q0, 0.0), (q0, -thick), (q1, -thick)] {
+                                put(top(q, dz), n);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
+                let y = a.cross(&x);
+                let s = Vector3::from(m.start);
+                let o = m.item.sec.outline();
+                let at = |q: [f64; 2], t: f64| s + x * q[0] + y * q[1] + a * t;
+                let mut put = |p: Vector3<f64>, n: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], rgba: [rgb[0], rgb[1], rgb[2], 255] });
+                let round = m.item.sec.round();
+                for k in 0..o.len() {
+                    let (q0, q1) = (o[k], o[(k + 1) % o.len()]);
+                    // a pipe is smooth: each corner keeps its own radial normal
+                    let side = |q: [f64; 2]| if round { (x * q[0] + y * q[1]).normalize() } else { (x * (q1[1] - q0[1]) - y * (q1[0] - q0[0])).normalize() };
+                    let (n0, n1) = (side(q0), side(q1));
+                    for (q, t, n) in [(q0, 0.0, n0), (q1, 0.0, n1), (q1, m.length, n1), (q0, 0.0, n0), (q1, m.length, n1), (q0, m.length, n0)] {
+                        put(at(q, t), n);
+                    }
+                }
+                for (t, n) in [(0.0, -a), (m.length, a)] {
+                    for tri in fill(&o) {
                         for k in tri {
-                            put(top(o[k], 0.0), Vector3::z());
+                            put(at(o[k], t), n);
                         }
-                        for k in tri.into_iter().rev() {
-                            put(top(o[k], -thick), -Vector3::z());
-                        }
-                    }
-                    // the walls of the slab: round every ring, the outside and the holes
-                    for (q0, q1) in m.outline.iter().flat_map(|ring| ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))) {
-                        let n = (a * (q1[0] - q0[0]) + x * (q1[1] - q0[1])).cross(&Vector3::z()).try_normalize(1e-12).unwrap_or(Vector3::z());
-                        for (q, dz) in [(q0, 0.0), (q1, -thick), (q1, 0.0), (q0, 0.0), (q0, -thick), (q1, -thick)] {
-                            put(top(q, dz), n);
-                        }
-                    }
-                    continue;
-                }
-            }
-            let (x, a) = (Vector3::from(m.xdir), Vector3::from(m.axis));
-            let y = a.cross(&x);
-            let s = Vector3::from(m.start);
-            let o = m.item.sec.outline();
-            let at = |q: [f64; 2], t: f64| s + x * q[0] + y * q[1] + a * t;
-            let mut put = |p: Vector3<f64>, n: Vector3<f64>| out.push(Solid { pos: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], rgba: [rgb[0], rgb[1], rgb[2], 255] });
-            let round = m.item.sec.round();
-            for k in 0..o.len() {
-                let (q0, q1) = (o[k], o[(k + 1) % o.len()]);
-                // a pipe is smooth: each corner keeps its own radial normal
-                let side = |q: [f64; 2]| if round { (x * q[0] + y * q[1]).normalize() } else { (x * (q1[1] - q0[1]) - y * (q1[0] - q0[0])).normalize() };
-                let (n0, n1) = (side(q0), side(q1));
-                for (q, t, n) in [(q0, 0.0, n0), (q1, 0.0, n1), (q1, m.length, n1), (q0, 0.0, n0), (q1, m.length, n1), (q0, m.length, n0)] {
-                    put(at(q, t), n);
-                }
-            }
-            for (t, n) in [(0.0, -a), (m.length, a)] {
-                for tri in fill(&o) {
-                    for k in tri {
-                        put(at(o[k], t), n);
                     }
                 }
             }

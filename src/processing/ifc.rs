@@ -299,7 +299,33 @@ pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], orig
         };
         let guid = g(&mut f);
         let about = format!("Fitted to the scan, RMS {:.1} mm, outline seen {:.0} %, length {:.3} m", m.rms * 1000.0, m.covered * 100.0, m.length);
-        elements.push(f.add(format!("{class}('{guid}',$,'{}','{}',$,#{place},#{def},$,{tail})", text(&m.item.name), text(&about))));
+        let element = f.add(format!("{class}('{guid}',$,'{}','{}',$,#{place},#{def},$,{tail})", text(&m.item.name), text(&about)));
+        elements.push(element);
+        // doors and windows: a box through the wall, voiding it
+        if let Section::Rect { h: thick, .. } = m.item.sec {
+            for o in super::openings::rects(m) {
+                let [lo, hi] = o;
+                let n = [m.axis[1] * m.xdir[2] - m.axis[2] * m.xdir[1], m.axis[2] * m.xdir[0] - m.axis[0] * m.xdir[2], m.axis[0] * m.xdir[1] - m.axis[1] * m.xdir[0]];
+                let (tc, zc) = ((lo[1] + hi[1]) / 2.0, (lo[0] + hi[0]) / 2.0);
+                let c = [0, 1, 2].map(|k| m.start[k] + m.xdir[k] * tc + m.axis[k] * zc - n[k] * (thick / 2.0 + 0.05));
+                let p2 = f.add("IFCCARTESIANPOINT((0.,0.))".to_string());
+                let a2 = f.add(format!("IFCAXIS2PLACEMENT2D(#{p2},$)"));
+                let prof = f.add(format!("IFCRECTANGLEPROFILEDEF(.AREA.,$,#{a2},{},{})", r(hi[1] - lo[1]), r(hi[0] - lo[0])));
+                let loc = f.point([c[0], c[1], c[2] - level]);
+                let ax = f.add(format!("IFCDIRECTION(({},{},{}))", r(n[0]), r(n[1]), r(n[2])));
+                let xd = f.add(format!("IFCDIRECTION(({},{},{}))", r(m.xdir[0]), r(m.xdir[1]), r(m.xdir[2])));
+                let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
+                let solid = f.add(format!("IFCEXTRUDEDAREASOLID(#{prof},#{pos},#{up},{})", r(thick + 0.1)));
+                let shape = f.add(format!("IFCSHAPEREPRESENTATION(#{body},'Body','SweptSolid',(#{solid}))"));
+                let def = f.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape}))"));
+                let place = f.placement(Some(storey_place), [0.0; 3]);
+                let kind = if super::openings::is_door(&o) { "Door" } else { "Window" };
+                let guid = g(&mut f);
+                let hole = f.add(format!("IFCOPENINGELEMENT('{guid}',$,'{kind} opening',$,$,#{place},#{def},$,.OPENING.)"));
+                let guid = g(&mut f);
+                f.add(format!("IFCRELVOIDSELEMENT('{guid}',$,$,$,#{element},#{hole})"));
+            }
+        }
     }
     // fittings: an elbow is its circle turned about the bend centre, a tee its two straight pieces
     for fit in fittings {

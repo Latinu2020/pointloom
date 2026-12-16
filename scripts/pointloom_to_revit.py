@@ -77,7 +77,7 @@ def parse(text):
                                             "sizes": [float(v) for v in r[5:9]],
                                             "a": [float(v) for v in r[9:12]], "b": [float(v) for v in r[12:15]]}
             elif k == "wall":
-                out["walls"].append({"name": r[2], "thick": float(r[3]), "height": float(r[4]),
+                out["walls"].append({"id": int(r[1]), "name": r[2], "thick": float(r[3]), "height": float(r[4]),
                                      "a": [float(v) for v in r[5:8]], "b": [float(v) for v in r[8:11]]})
             elif k == "slab":
                 out["slabs"].append({"id": int(r[1]), "name": r[2], "thick": float(r[3]),
@@ -88,6 +88,10 @@ def parse(text):
                 if len(v) % 3 or len(v) < 9:
                     raise ValueError("a slab outline needs 3 or more points")
                 out["slabs"][-1].setdefault("loops", []).append([v[j:j + 3] for j in range(0, len(v), 3)])
+            elif k == "opening":
+                # a door or window of the wall before it: its low and high corners on the wall's middle line
+                wall = [w for w in out["walls"] if w["id"] == int(r[1])][-1]
+                wall.setdefault("openings", []).append({"kind": r[2], "a": [float(v) for v in r[3:6]], "b": [float(v) for v in r[6:9]]})
             elif k == "xdir":
                 out["frames"][int(r[1])]["xdir"] = [float(v) for v in r[2:5]]
             else:
@@ -336,7 +340,7 @@ try:
                 report.append("%s %s not created: %s" % (fr["role"], fr["name"], e))
         report.append("beams and columns created: %d of %d" % (nf, len(model["frames"])))
         # 5. walls: a line at the base, the height, the thickness
-        nw = 0
+        nw, no = 0, 0
         wall_types = list(FilteredElementCollector(doc).OfClass(WallType).ToElements())
         for w in model["walls"]:
             try:
@@ -349,9 +353,19 @@ try:
                 a, b = pt(w["a"], shift), pt(w["b"], shift)
                 wall = Wall.Create(doc, Line.CreateBound(XYZ(a.X, a.Y, a.Z), XYZ(b.X, b.Y, a.Z)), wt.Id, level.Id, w["height"] * FEET, a.Z - level.Elevation, False, False)
                 nw += 1
+                # doors and windows as rectangular openings cut in the wall
+                for o in w.get("openings", []):
+                    try:
+                        doc.Regenerate()
+                        doc.Create.NewOpening(wall, pt(o["a"], shift), pt(o["b"], shift))
+                        no += 1
+                    except Exception as e:
+                        report.append("opening not cut: %s" % e)
             except Exception as e:
                 report.append("wall not created: %s" % e)
         report.append("walls created: %d of %d" % (nw, len(model["walls"])))
+        if no:
+            report.append("door and window openings cut: %d" % no)
         # 6. slabs: the top outline at its height (Revit 2022 and later)
         ns = 0
         # only real floors: FloorType also covers foundation slabs

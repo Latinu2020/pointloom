@@ -12,13 +12,14 @@ sample = "\n".join([
     "pipe\t0\tDN200\t200.0\t219.1\t0\t0\t0\t1\t0\t0", "pipe\t1\tDN200\t200.0\t219.1\t1\t0\t0\t1\t2\t0",
     "elbow\t0\t1\t1\t0", "tee\t0\t1\t1\t1",
     "frame\t5\tcolumn\tHEA 140\ti\t133.0\t140.0\t5.5\t8.5\t1\t1\t0\t1\t1\t3", "xdir\t5\t1.000000\t0.000000\t0.000000",
-    "wall\t6\tWall 200\t200.0\t3.0000\t0\t0\t0\t4\t0\t0", "slab\t7\tSlab 200 cm\t200.0\t0\t0\t0\t5\t0\t0\t5\t4\t0\t0\t4\t0",
+    "wall\t6\tWall 200\t200.0\t3.0000\t0\t0\t0\t4\t0\t0", "opening\t6\twindow\t1\t0\t1\t2\t0\t2.2", "slab\t7\tSlab 200 cm\t200.0\t0\t0\t0\t5\t0\t0\t5\t4\t0\t0\t4\t0",
     "loop\t7\t0\t0\t0\t5\t0\t0\t5\t2\t0\t2\t2\t0\t2\t4\t0\t0\t4\t0", "loop\t7\t0.5\t0.5\t0\t1\t0.5\t0\t1\t1\t0"])
 m = parse(sample)
 assert m["base"] == [436000.0, 919000.0, 12.0] and len(m["pipes"]) == 2
 assert m["elbows"] == [((0, 1), (1, 0))] and m["tees"] == [((0, 1), (1, 1))]
 f = m["frames"][5]
 assert f["role"] == "column" and f["sizes"] == [133.0, 140.0, 5.5, 8.5] and f["b"] == [1.0, 1.0, 3.0] and f["xdir"] == [1.0, 0.0, 0.0]
+assert m["walls"][0]["openings"] == [{"kind": "window", "a": [1.0, 0.0, 1.0], "b": [2.0, 0.0, 2.2]}]
 assert m["walls"][0]["height"] == 3.0 and m["walls"][0]["b"] == [4.0, 0.0, 0.0] and m["slabs"][0]["corners"][2] == [5.0, 4.0, 0.0]
 assert len(m["slabs"][0]["loops"]) == 2 and len(m["slabs"][0]["loops"][0]) == 6 and m["slabs"][0]["loops"][0][3] == [2.0, 2.0, 0.0]
 for bad in ("nothing", "pointloom-revit\t1\npipe\t0\tDN200", "pointloom-revit\t1\nwhat\t1"):
