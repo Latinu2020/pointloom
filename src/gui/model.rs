@@ -424,6 +424,22 @@ impl Modeller {
         self.inset = None;
     }
 
+    /// Puts the elements that run nearly along or across the building's axes exactly onto them; those already in a
+    /// fitting stay. A pipe moves only while its points still lie on it.
+    pub fn align(&mut self, cloud: &Cloud) {
+        let Some(axis) = fit::building_axis(&self.members) else { return };
+        let inside = self.batch().keep();
+        let tol = self.tol_mm as f64 / 1000.0;
+        let ports: Vec<[f64; 3]> = self.fittings.iter().flat_map(fit::ports).collect();
+        for m in self.members.iter_mut().filter(|m| !ports.iter().any(|&p| fit::ends_at(m, p))) {
+            if m.role == Role::Pipe {
+                crate::processing::place::align_pipe(cloud, m, axis, tol, &inside);
+            } else {
+                fit::align(m, axis, 0.02);
+            }
+        }
+    }
+
     /// Adds an elbow or a tee wherever pipes meet (in the section box, when it is on).
     pub fn auto_join(&mut self) {
         let mut members = self.members.clone();

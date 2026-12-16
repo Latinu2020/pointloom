@@ -327,7 +327,6 @@ impl App {
                 if std::mem::take(&mut self.adopt_pending) {
                     self.adopt();
                     if self.chain_from.is_some() {
-                        self.model.auto_join();
                         self.chain_next();
                     }
                     if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
@@ -444,6 +443,10 @@ impl App {
         };
         let shift = [0, 1, 2].map(|k| d.origin[k] - c.origin[k]);
         self.model.adopt(c, &d.objects, shift);
+        // in a chain this waits for the end, when the steel shows the axes better than the pipes alone
+        if self.chain_from.is_none() {
+            self.model.align(c);
+        }
     }
 
     /// Takes back the elements saved by themselves the last time this scan was open.
@@ -474,6 +477,11 @@ impl App {
         use crate::processing::{catalog::Family, place};
         let Some(stage) = self.chain.pop() else {
             if let Some(from) = self.chain_from.take() {
+                // with everything found: onto the building's axes, then the fittings
+                if let Some(cloud) = self.cloud.clone() {
+                    self.model.align(&cloud);
+                }
+                self.model.auto_join();
                 // a last look: nothing twice
                 let twice = self.model.clean();
                 let n = self.model.members.len().saturating_sub(from);
@@ -496,7 +504,6 @@ impl App {
                     return self.find();
                 }
                 self.adopt();
-                self.model.auto_join();
                 self.chain_next();
             }
             Stage::Steel => {

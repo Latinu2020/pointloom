@@ -171,6 +171,23 @@ pub fn refit_pipe(cloud: &Cloud, m: &mut Member, tol: f64, keep: &(dyn Fn(&[f32;
     (m.rms, m.covered) = (rms, covered);
 }
 
+/// Puts a detected pipe that runs nearly along or across the building's axes exactly onto them, when its points
+/// still lie on it: a pipe really laid at a small angle keeps it.
+pub fn align_pipe(cloud: &Cloud, m: &mut Member, axis: f64, tol: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) {
+    let mut new = m.clone();
+    if !fit::align(&mut new, axis, 0.1) {
+        return;
+    }
+    let (rms, covered) = pipe_quality(cloud, &new, tol, keep);
+    if rms < m.rms + 0.002 && covered >= m.covered - 0.05 {
+        (new.rms, new.covered) = (rms, covered);
+        if std::env::var_os("POINTLOOM_REFIT_LOG").is_some() {
+            eprintln!("aligned {} {:.1} m: rms {:.1} -> {:.1} mm", m.item.name, m.length, m.rms * 1000.0, rms * 1000.0);
+        }
+        *m = new;
+    }
+}
+
 /// The element of `spec.family` on the scan point `at` (local coordinates).
 pub fn member(cloud: &Cloud, at: [f64; 3], spec: &Spec) -> Result<Member, Why> {
     let axis = match (spec.axis, spec.family) {

@@ -741,6 +741,47 @@ pub fn straighten(m: &mut Member, max_shift: f64) {
     m.xdir = unit(sub(m.xdir, mul(to, dot(m.xdir, to))));
 }
 
+/// The plan angle of a level element, `None` for a sloped or vertical one and for a slab.
+fn heading(m: &Member) -> Option<f64> {
+    (m.role != Role::Slab && m.axis[2].abs() < 0.1).then(|| m.axis[1].atan2(m.axis[0]))
+}
+
+/// The turn from `a` to `b`, taking directions a right angle apart as the same: within ±45°.
+fn quarter_turn(a: f64, b: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    (b - a + FRAC_PI_4).rem_euclid(FRAC_PI_2) - FRAC_PI_4
+}
+
+/// The direction of the building's axes (radians, modulo a right angle): the one most of the level elements' length
+/// follows. `None` when fewer than three, or less than 30 % of the length, agree within 1.5°.
+pub fn building_axis<'a>(members: impl IntoIterator<Item = &'a Member>) -> Option<f64> {
+    let level: Vec<(f64, f64)> = members.into_iter().filter_map(|m| Some((heading(m)?, m.length))).collect();
+    let total: f64 = level.iter().map(|e| e.1).sum();
+    let near = |a: f64| level.iter().filter(move |e| quarter_turn(a, e.0).abs() < 1.5f64.to_radians());
+    let (a, length) = level.iter().map(|e| (e.0, near(e.0).map(|f| f.1).sum::<f64>())).max_by(|x, y| x.1.total_cmp(&y.1))?;
+    if near(a).count() < 3 || length < 0.3 * total {
+        return None;
+    }
+    Some(a + near(a).map(|e| quarter_turn(a, e.0) * e.1).sum::<f64>() / length)
+}
+
+/// Turns a level element that runs nearly along or across the building's axes exactly onto them, about its middle,
+/// when neither end moves more than `max_shift`. False when nothing changed.
+pub fn align(m: &mut Member, axis: f64, max_shift: f64) -> bool {
+    let Some(a) = heading(m) else { return false };
+    let turn = quarter_turn(a, axis);
+    let half = m.length / 2.0;
+    if turn.abs() < 1e-9 || turn.abs() > 1.5f64.to_radians() || half * turn.abs() > max_shift {
+        return false;
+    }
+    let (s, c) = turn.sin_cos();
+    let spin = |v: P3| [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]];
+    let mid = add(m.start, mul(m.axis, half));
+    (m.axis, m.xdir) = (spin(m.axis), spin(m.xdir));
+    m.start = sub(mid, mul(m.axis, half));
+    true
+}
+
 /// True when an end of `m` sits at `port` of a fitting.
 pub fn ends_at(m: &Member, port: P3) -> bool {
     let end = add(m.start, mul(m.axis, m.length));
@@ -1265,6 +1306,21 @@ mod tests {
         assert_eq!(grade(&m), 0);
         m.covered = 0.1;
         assert_eq!(grade(&m), 2);
+    }
+
+    #[test]
+    fn elements_nearly_on_the_building_axes_are_put_on_them() {
+        let item = Item { name: "x".into(), sec: Section::Circle { d: 0.2 } };
+        let at = |deg: f64, length: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            Member { role: Role::Pipe, item: item.clone(), start: [0.0; 3], axis: [c, s, 0.0], xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 0.6, outline: Vec::new(), alt: None }
+        };
+        let mut all = vec![at(30.0, 10.0), at(120.0, 8.0), at(210.0, 6.0), at(30.6, 2.0), at(73.0, 3.0)];
+        let axis = building_axis(&all).unwrap();
+        assert!(quarter_turn(axis, 30f64.to_radians()).abs() < 0.2f64.to_radians(), "{axis}");
+        assert!(align(&mut all[3], axis, 0.05) && !align(&mut all[4], axis, 0.05));
+        assert!(quarter_turn(heading(&all[3]).unwrap(), axis).abs() < 1e-9);
+        assert!(building_axis(&all[3..]).is_none());
     }
 
     #[test]
