@@ -103,6 +103,7 @@ pub struct App {
     renderer: Arc<Mutex<Renderer>>,
     /// tests: POINTLOOM_SHOT=<file.ppm> saves a picture of the window when it is idle, then closes it
     shot: Option<(PathBuf, u32)>,
+    pano: super::pano::Pano,
     frame_ms: Vec<f32>,
     _all: bool,
 }
@@ -166,6 +167,7 @@ impl App {
             core: [[-5.0; 3], [5.0; 3]],
             renderer: Default::default(),
             shot: std::env::var_os("POINTLOOM_SHOT").map(|p| (p.into(), 0)),
+            pano: Default::default(),
             frame_ms: Vec::new(),
             // tests: POINTLOOM_ALL=1 loads every point
             _all: std::env::var_os("POINTLOOM_ALL").map(|_| crate::processing::cloud::MAX_POINTS.store(u64::MAX, Ordering::Relaxed)).is_some(),
@@ -275,6 +277,11 @@ impl App {
                     }
                 }
                 self.cloud = Some(c);
+                self.pano = super::pano::Pano::new(&self.files);
+                // tests: POINTLOOM_PANO=<yaw>,<pitch> (radians) opens the first panorama looking that way
+                if let (true, Ok(look)) = (self.shot.is_some(), std::env::var("POINTLOOM_PANO")) {
+                    self.pano.look(&look);
+                }
                 self.scene.cam.fit(self.core[0], self.core[1]);
                 if self.shot.is_some() && std::env::var_os("POINTLOOM_RESTORE").is_some() {
                     // tests: take back the last session, as the button does
@@ -864,6 +871,10 @@ impl App {
                 if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Adaugă fișiere", icon::PLUS), format!("{}  Add files", icon::PLUS)))).clicked() {
                     self.open();
                 }
+                let n = self.pano.count();
+                if n > 0 && self.cloud.is_some() && ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Panorame ({n})", icon::CUBE), format!("{}  Panoramas ({n})", icon::CUBE)))).on_hover_text(tr!("Pozele din pozițiile scannerului: te uiți în jur ca de acolo.", "The pictures from the scanner's positions: look around as from there.")).clicked() {
+                    self.pano.open = true;
+                }
                 let mut reload = false;
                 if let Some(c) = &self.cloud {
                     row(ui, &p, tr!("Puncte", "Points"), &thousands(c.total));
@@ -1091,6 +1102,12 @@ impl App {
     fn view(&mut self, ctx: &egui::Context) {
         let p = self.pal();
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            if self.pano.open && self.cloud.is_some() {
+                if let Err(e) = self.pano.show(ui) {
+                    self.message = e;
+                }
+                return;
+            }
             let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
             if self.cloud.is_none() {
                 return self.empty(ui, rect, &p);

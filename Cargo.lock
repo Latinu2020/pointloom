@@ -2616,6 +2616,7 @@ dependencies = [
  "e57",
  "eframe",
  "egui-phosphor",
+ "image",
  "las",
  "nalgebra",
  "rand",
