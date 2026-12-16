@@ -7,7 +7,6 @@ Ideas in rough order of priority. Nothing here is promised for a date.
 
 ## Later
 
-- Suggest the same size in another profile family (HEA, HEB, IPE) when the scan fits both.
 - A side panel that can be dragged to the width you want.
 
 ## At the end

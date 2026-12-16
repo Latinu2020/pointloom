@@ -239,6 +239,12 @@ impl App {
             }
         });
         group(ui, p, tr!("Verificare", "Check"), |ui| {
+            if big(ui, p, icon::GIT_DIFF, tr!("Altă familie", "Other family"), tr!("Încearcă HEA, HEB, HEM, IPE, IPN pe grinda sau stâlpul ales", "Tries HEA, HEB, HEM, IPE, IPN on the picked beam or column"), idle && self.model.picked_i_section(), false) {
+                if let Some(c) = self.cloud.clone() {
+                    self.model.other_family(&c);
+                    self.message = self.model.said().to_string();
+                }
+            }
             if big(ui, p, icon::CROSSHAIR, tr!("Următorul", "Next"), tr!("Următorul element de verificat", "The next element to check"), self.modelling && !self.model.members.is_empty(), false) {
                 self.model.next_to_check();
             }

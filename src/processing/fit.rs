@@ -24,7 +24,7 @@ pub struct Fit {
     /// mean squared distance cut at the tolerance, over the tolerance squared: places the section
     loss: f64,
     /// `loss` plus the outline left uncovered: picks the size
-    score: f64,
+    pub score: f64,
     /// the runner-up size, set by `fit_best`
     pub alt: Option<(String, f64)>,
 }

@@ -223,6 +223,27 @@ pub fn member(cloud: &Cloud, at: [f64; 3], spec: &Spec) -> Result<Member, Why> {
     Ok(fit::member(role, item, &f, &pl, t0, t1))
 }
 
+/// I-sections are made in several families of near sizes: the size of another of them that fits a beam or a column
+/// about as well (within 15 %) or better, and how much worse it scores (below 0 when it scores better). Only sizes
+/// within a quarter of its height and width are tried, on a sample of the cut: a fit costs a good part of a second.
+pub fn other_family(cloud: &Cloud, m: &Member, tol: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Option<(String, f64)> {
+    const I: [Family; 5] = [Family::Ipe, Family::Ipn, Family::Hea, Family::Heb, Family::Hem];
+    let own = I.into_iter().find(|f| f.items().iter().any(|i| i.name == m.item.name))?;
+    let mid = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length / 2.0);
+    let pl = across(mid, m.axis);
+    let cut = slice(cloud, &pl, 0.025, keep);
+    let pts: Vec<[f64; 2]> = cut.iter().step_by((cut.len() / 600).max(1)).map(|q| [q[0] as f64, q[1] as f64]).collect();
+    let Section::I { h: h0, b: b0, .. } = m.item.sec else { return None };
+    let base = fit::fit(&m.item.sec, &pts, [0.0, 0.0], tol)?.score.max(1e-9);
+    let near = |s: &Section| matches!(*s, Section::I { h, b, .. } if (h - h0).abs() <= 0.25 * h0 && (b - b0).abs() <= 0.25 * b0);
+    let sizes: Vec<Item> = I.into_iter().filter(|&f| f != own).flat_map(|f| f.items()).filter(|i| near(&i.sec)).collect();
+    sizes
+        .into_par_iter()
+        .filter_map(|item| fit::fit(&item.sec, &pts, [0.0, 0.0], tol).map(|f| (item.name, f.score / base - 1.0)))
+        .filter(|c| c.1 < 0.15)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// The floor slab under `at`: its top on the scanned floor, its outline where the floor has points, `thick` metres thick.
 pub fn slab(cloud: &Cloud, at: [f64; 3], tol: f64, thick: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Option<Member> {
     let near: Vec<[f64; 3]> = cloud
@@ -572,6 +593,31 @@ mod tests {
         assert!(m.start[1].abs() < 0.004 && m.start[2].abs() < 0.004, "{:?}", m.start);
         assert!(m.item.name == "DN200" && (m.item.sec.diag() - 2.0 * r).abs() < 0.002, "{} {}", m.item.name, m.item.sec.diag());
         assert!(m.rms < 0.004 && m.covered > 0.4 && m.covered < 0.65, "{} {}", m.rms, m.covered);
+    }
+
+    #[test]
+    fn an_heb_modelled_as_hea_gets_the_heb_suggested() {
+        // the outline of an HEB 200 along x, sampled every 5 mm, 2 m long
+        let heb = Family::Heb.items().into_iter().find(|i| i.name == "HEB 200").unwrap();
+        let ring = heb.sec.outline();
+        let mut points = Vec::new();
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / 0.005).ceil() as usize;
+            for k in 0..n {
+                let t = k as f64 / n as f64;
+                for x in 0..400 {
+                    let (y, z) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                    points.push(crate::processing::cloud::Pt { pos: [x as f32 * 0.005, y as f32, z as f32], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] });
+                }
+            }
+        }
+        let cloud = Cloud::from_points(points);
+        let pl = across([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        // the cut's own axes: line the HEA up the same way
+        let mut m = member(Family::Hea, Role::Beam, "HEA 200", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.0);
+        m.xdir = pl.u.into();
+        let (name, worse) = other_family(&cloud, &m, 0.005, &|_| true).expect("a suggestion");
+        assert!(name.starts_with("HEB") && worse < 0.0, "{name} {worse}");
     }
 
     #[test]

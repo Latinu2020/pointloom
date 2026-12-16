@@ -324,6 +324,31 @@ impl Modeller {
         }
     }
 
+    /// Whether the picked element is a beam or a column of an I-section family.
+    pub fn picked_i_section(&self) -> bool {
+        self.selected.and_then(|i| self.members.get(i)).is_some_and(|m| matches!(m.role, Role::Beam | Role::Column) && matches!(m.item.sec, Section::I { .. }))
+    }
+
+    /// Tries the I-section families other than the picked element's: one that fits about as well or better is said
+    /// and kept as the element's near alternative.
+    pub fn other_family(&mut self, cloud: &Cloud) {
+        let Some(i) = self.selected.filter(|_| self.picked_i_section()) else { return };
+        let keep = self.batch().keep();
+        let m = &mut self.members[i];
+        self.said = match place::other_family(cloud, m, self.tol_mm as f64 / 1000.0, &keep) {
+            Some((name, worse)) => {
+                let said = if worse < 0.0 {
+                    tr!(format!("{name} se potrivește cu {:.0} % mai bine decât {}.", -worse * 100.0, m.item.name), format!("{name} fits {:.0} % better than {}.", -worse * 100.0, m.item.name))
+                } else {
+                    tr!(format!("{name} se potrivește aproape la fel ({:+.0} %): verifică pe desen.", worse * 100.0), format!("{name} fits nearly as well ({:+.0} %): check the drawing.", worse * 100.0))
+                };
+                m.alt = Some((name, worse));
+                said
+            }
+            None => tr!(format!("Nicio altă familie nu se potrivește la fel de bine ca {}.", m.item.name), format!("No other family fits as well as {}.", m.item.name)),
+        };
+    }
+
     pub fn choose(&mut self, f: Family) {
         self.family = f;
         self.size = None;
@@ -1401,7 +1426,7 @@ impl Modeller {
         paint.text(frame.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, tr!(format!("Secțiune · {}", m.item.name), format!("Section · {}", m.item.name)), bold(13.5), p.text);
         paint.text(frame.left_top() + vec2(12.0, 29.0), Align2::LEFT_TOP, {
             // a size that scored almost as well is worth a look: HEA, HEB and IPE differ by a few millimetres
-            let close = m.alt.as_ref().filter(|(_, worse)| *worse < 0.5).map_or(String::new(), |(n, worse)| format!("  ·  {} {n} (+{:.0} %)", tr!("aproape:", "close:"), worse * 100.0));
+            let close = m.alt.as_ref().filter(|(_, worse)| *worse < 0.5).map_or(String::new(), |(n, worse)| format!("  ·  {} {n} ({:+.0} %)", tr!("aproape:", "close:"), worse * 100.0));
             format!("±{:.1} mm  ·  {:.0} %{close}", m.rms * 1000.0, m.covered * 100.0)
         }, FontId::proportional(11.5), p.dim);
         let clip = ui.painter_at(area);
