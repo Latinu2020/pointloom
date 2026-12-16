@@ -199,8 +199,58 @@ fn text_lines(path: &std::path::Path) -> Result<impl Iterator<Item = std::io::Re
     Ok(std::io::BufRead::lines(std::io::BufReader::new(file)))
 }
 
+/// A `.pts` that is not text: the point file of an InfiPoints project (`Index/Grid.pts`), 24 bytes a point: x, y, z
+/// (f32), intensity (u16), 2 unused, colour as blue, green, red, alpha, 4 unused.
+const RECORD: usize = 24;
+
+fn is_binary(path: &std::path::Path) -> Result<bool> {
+    let mut head = [0u8; 4096];
+    let mut file = std::fs::File::open(path).with_context(|| tr!(format!("Nu pot deschide {}", path.display()), format!("Cannot open {}", path.display())))?;
+    let n = std::io::Read::read(&mut file, &mut head)?;
+    Ok(head[..n].contains(&0) && file.metadata()?.len() % RECORD as u64 == 0)
+}
+
+fn binary_point(r: &[u8]) -> ([f64; 3], u16, [u16; 3]) {
+    let at = std::array::from_fn(|k| f32::from_le_bytes([r[4 * k], r[4 * k + 1], r[4 * k + 2], r[4 * k + 3]]) as f64);
+    (at, u16::from_le_bytes([r[12], r[13]]), [r[18] as u16, r[17] as u16, r[16] as u16])
+}
+
+/// Calls `point` with every `stride`-th point of a binary `.pts` file.
+fn binary_read(path: &std::path::Path, stride: u64, cancel: &AtomicBool, mut point: impl FnMut([f64; 3], u16, [u16; 3])) -> Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let mut block = vec![0u8; RECORD * 100_000];
+    let mut i = 0u64;
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), tr!("Oprit.", "Stopped."));
+        let mut n = 0;
+        while n < block.len() {
+            match std::io::Read::read(&mut file, &mut block[n..])? {
+                0 => break,
+                m => n += m,
+            }
+        }
+        if n < RECORD {
+            return Ok(());
+        }
+        for r in block[..n].chunks_exact(RECORD) {
+            if i % stride == 0 {
+                let (p, intensity, rgb) = binary_point(r);
+                if p.iter().all(|c| c.is_finite()) {
+                    point(p, intensity, rgb);
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 /// The number of points of a text file and the first one, which anchors the local coordinates.
 fn text_peek(path: &std::path::Path) -> Result<(u64, [f64; 3])> {
+    if is_binary(path)? {
+        let mut head = [0u8; RECORD];
+        std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut head)?;
+        return Ok((std::fs::metadata(path)?.len() / RECORD as u64, binary_point(&head).0));
+    }
     let (mut n, mut first) = (0u64, None);
     for line in text_lines(path)? {
         if let Some((p, _, _)) = text_point(&line?) {
@@ -215,6 +265,13 @@ fn text_peek(path: &std::path::Path) -> Result<(u64, [f64; 3])> {
 /// Reads every `stride`-th point of a PTS or XYZ file.
 fn text_read(path: &std::path::Path, file: usize, origin: [f64; 3], stride: u64, cancel: &AtomicBool) -> Result<Vec<Raw>> {
     let (mut out, mut i) = (Vec::new(), 0u64);
+    if is_binary(path)? {
+        binary_read(path, stride, cancel, |p, intensity, rgb| {
+            let pos = [(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32, (p[2] - origin[2]) as f32];
+            out.push((Pt { pos, rgb: [0; 3], intensity: 0, class: 0, file: file as u8, _pad: [0; 2] }, intensity, rgb));
+        })?;
+        return Ok(out);
+    }
     for line in text_lines(path)? {
         let Some((p, intensity, rgb)) = text_point(&line?) else { continue };
         if i % stride == 0 {
@@ -427,6 +484,20 @@ mod tests {
         assert_eq!((c.points.len(), c.has_rgb), (2, true));
         let x: f64 = c.points.iter().map(|p| p.pos[0] as f64 + c.origin[0]).fold(f64::MIN, f64::max);
         assert!((x - 500001.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_binary_pts_file_is_read() {
+        let mut data = Vec::new();
+        for i in 0..3u8 {
+            data.extend([i as f32, 2.0, 3.0].iter().flat_map(|c| c.to_le_bytes()));
+            data.extend([100, 0, 0, 0, 10, 20, 30, 255, 1, 0, 0, 0]);
+        }
+        let path = std::env::temp_dir().join(format!("pointloom_test_bin_{}.pts", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let c = Cloud::load(std::slice::from_ref(&path), &AtomicBool::new(false), &|_, _| {}).unwrap();
+        std::fs::remove_file(path).ok();
+        assert_eq!((c.points.len(), c.points[0].rgb), (3, [30, 20, 10]));
     }
 
     #[test]
