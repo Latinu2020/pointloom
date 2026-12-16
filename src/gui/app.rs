@@ -443,7 +443,7 @@ impl App {
             return self.find();
         };
         let shift = [0, 1, 2].map(|k| d.origin[k] - c.origin[k]);
-        self.model.adopt(&d.objects, shift);
+        self.model.adopt(c, &d.objects, shift);
     }
 
     /// Takes back the elements saved by themselves the last time this scan was open.

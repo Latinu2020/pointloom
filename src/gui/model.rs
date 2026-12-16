@@ -385,14 +385,17 @@ impl Modeller {
 
     /// Takes the pipes found by the automatic detection as modelled pipes (in the section box, when it is on), leaving
     /// out those already modelled. `shift` moves the detection's coordinates into the scan's.
-    pub fn adopt(&mut self, objects: &[Object], shift: [f64; 3]) {
+    pub fn adopt(&mut self, cloud: &Cloud, objects: &[Object], shift: [f64; 3]) {
         let mut new: Vec<Member> = Vec::new();
         let mut skipped = 0;
+        let inside = self.batch().keep();
         for mut m in objects.iter().filter_map(fit::detected_pipe) {
             m.start = [0, 1, 2].map(|k| m.start[k] + shift[k]);
             if !self.mid_inside(&m) || self.members.iter().chain(&new).any(|e| e.role == Role::Pipe && fit::same_run(&m, e)) {
                 skipped += 1;
             } else {
+                // the detection is rough: fit it again on the points, and measure how well the scan shows it
+                crate::processing::place::refit_pipe(cloud, &mut m, self.tol_mm as f64 / 1000.0, &inside);
                 new.push(m);
             }
         }
@@ -916,7 +919,7 @@ impl Modeller {
                 };
                 ui.painter().circle_filled(rect.left_center() + vec2(10.0, 0.0), 4.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
                 ui.painter().text(rect.left_top() + vec2(22.0, 3.0), Align2::LEFT_TOP, &m.item.name, bold(13.0), ink);
-                ui.painter().text(rect.left_bottom() + vec2(22.0, -3.0), Align2::LEFT_BOTTOM, format!("{:.2} m  ·  ±{:.1} mm  ·  {:.0} %", m.length, m.rms * 1000.0, m.covered * 100.0), FontId::proportional(11.5), if on { p.on_accent } else { p.dim });
+                ui.painter().text(rect.left_bottom() + vec2(22.0, -3.0), Align2::LEFT_BOTTOM, format!("{:.2} m  ·  ±{:.1} mm  ·  {:.0} %", m.length, m.rms * 1000.0, m.covered * 100.0), FontId::proportional(11.5), if on { p.on_accent } else if m.covered < 0.25 { p.bad } else { p.dim });
                 let bin = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(24.0, 24.0));
                 let b = ui.interact(bin, ui.id().with(("drop", i)), Sense::click()).on_hover_text(tr!("Șterge", "Delete"));
                 ui.painter().text(bin.center(), Align2::CENTER_CENTER, icon::TRASH, FontId::proportional(15.0), if b.hovered() { p.bad } else { ink });

@@ -67,6 +67,102 @@ fn around(cloud: &Cloud, at: [f64; 3], keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)
     cloud.near_box(lo, hi).into_iter().flatten().filter(|p| keep(&p.pos)).map(|p| p.pos.map(|c| c as f64)).filter(|p| (0..3).all(|k| (p[k] - at[k]).abs() < 0.6)).collect()
 }
 
+/// The cuts across a pipe at `n` places along it: each cut's plane and its points within `window` of the axis.
+fn cuts(cloud: &Cloud, m: &Member, window: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> Vec<(Plane, Vec<[f64; 2]>)> {
+    let n = ((m.length / 0.5) as usize).clamp(4, 24);
+    (0..n)
+        .map(|i| {
+            let at = [0, 1, 2].map(|k| m.start[k] + m.axis[k] * m.length * (i as f64 + 0.5) / n as f64);
+            let pl = across(at, m.axis);
+            let reach = window as f32 * 1.5;
+            let pts = cloud
+                .near_box(at.map(|c| c as f32 - reach), at.map(|c| c as f32 + reach))
+                .into_iter()
+                .flatten()
+                .filter(|p| keep(&p.pos))
+                .filter_map(|p| {
+                    let d = Vector3::new(p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64) - pl.origin;
+                    let q = [d.dot(&pl.u), d.dot(&pl.v)];
+                    (d.dot(&pl.n).abs() <= 0.02 && q[0].hypot(q[1]) <= window).then_some(q)
+                })
+                .collect();
+            (pl, pts)
+        })
+        .collect()
+}
+
+/// How well the scan shows pipe `m`: the rms (m) of the points near its surface, and the share of its circumference
+/// that has points on it (a scan from one side shows at most half), the middle value over the cuts.
+pub fn pipe_quality(cloud: &Cloud, m: &Member, tol: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> (f64, f64) {
+    let r = m.item.sec.diag() / 2.0;
+    let (mut sum, mut count) = (0.0, 0usize);
+    let mut shares: Vec<f64> = Vec::new();
+    for (_, pts) in cuts(cloud, m, r + 0.08, keep) {
+        let mut seen = [false; 36];
+        for q in pts {
+            let off = q[0].hypot(q[1]) - r;
+            if off.abs() < 0.06 {
+                sum += off * off;
+                count += 1;
+            }
+            if off.abs() < (2.0 * tol).max(0.015) {
+                seen[((q[1].atan2(q[0]) / std::f64::consts::TAU + 0.5) * 36.0) as usize % 36] = true;
+            }
+        }
+        shares.push(seen.iter().filter(|s| **s).count() as f64 / 36.0);
+    }
+    shares.sort_by(f64::total_cmp);
+    ((sum / count.max(1) as f64).sqrt(), shares.get(shares.len() / 2).copied().unwrap_or(0.0))
+}
+
+/// Fits a detected pipe again from circles on cuts along it: its axis goes through their centres and its size is
+/// their middle radius. The new fit is kept only when the points lie closer to it; `rms` and `covered` are then measured.
+pub fn refit_pipe(cloud: &Cloud, m: &mut Member, tol: f64, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) {
+    let r0 = m.item.sec.diag() / 2.0;
+    let before = pipe_quality(cloud, m, tol, keep);
+    let (mut centres, mut radii) = (Vec::new(), Vec::new());
+    for (pl, pts) in cuts(cloud, m, 1.25 * r0 + 0.08, keep) {
+        let Some((c, r)) = fit::circle(&pts, [0.0, 0.0], 1.25 * r0 + 0.08, tol) else { continue };
+        if (r - r0).abs() < 0.15 * r0 + 0.02 && c[0].hypot(c[1]) < 0.2 * r0 + 0.05 {
+            centres.push(pl.origin + pl.u * c[0] + pl.v * c[1]);
+            radii.push(r);
+        }
+    }
+    let mut new = m.clone();
+    if centres.len() >= 3 {
+        // the line through the centres, fitted again without the ones far off it
+        let line = |pts: &[Vector3<f64>]| {
+            let mid = pts.iter().sum::<Vector3<f64>>() / pts.len() as f64;
+            let cov = pts.iter().fold(nalgebra::Matrix3::zeros(), |s, p| s + (p - mid) * (p - mid).transpose());
+            let e = nalgebra::SymmetricEigen::new(cov);
+            let top = (0..3).max_by(|&a, &b| e.eigenvalues[a].total_cmp(&e.eigenvalues[b])).unwrap_or(0);
+            (mid, e.eigenvectors.column(top).into_owned())
+        };
+        let (mid, d) = line(&centres);
+        let near: Vec<Vector3<f64>> = centres.iter().copied().filter(|p| ((p - mid) - d * (p - mid).dot(&d)).norm() < 0.03).collect();
+        let (mid, mut d) = if near.len() >= 3 { line(&near) } else { (mid, d) };
+        let axis = Vector3::from(m.axis);
+        if d.dot(&axis) < 0.0 {
+            d = -d;
+        }
+        // a short pipe's centres give a poor direction: only a small correction is believed
+        if d.dot(&axis) > 3f64.to_radians().cos() {
+            let start = mid + d * (Vector3::from(m.start) - mid).dot(&d);
+            let end = mid + d * (Vector3::from(m.start) + axis * m.length - mid).dot(&d);
+            let x = d.cross(&if d.z.abs() < 0.9 { Vector3::z() } else { Vector3::x() }).normalize();
+            radii.sort_by(f64::total_cmp);
+            let dia = 2.0 * radii[radii.len() / 2];
+            new.item = nearest_pipe(dia).unwrap_or(Item { name: format!("D{:.0}", dia * 1000.0), sec: Section::Circle { d: dia } });
+            (new.start, new.axis, new.xdir, new.length) = (start.into(), d.into(), x.into(), (end - start).norm());
+        }
+    }
+    let after = pipe_quality(cloud, &new, tol, keep);
+    // better: the points lie closer to it, and about as much of the circumference is still seen
+    let better = after.0 < before.0 && after.1 >= before.1 - 0.08;
+    let (rms, covered) = if better { *m = new; after } else { before };
+    (m.rms, m.covered) = (rms, covered);
+}
+
 /// The element of `spec.family` on the scan point `at` (local coordinates).
 pub fn member(cloud: &Cloud, at: [f64; 3], spec: &Spec) -> Result<Member, Why> {
     let axis = match (spec.axis, spec.family) {
@@ -315,6 +411,30 @@ mod on_a_real_scan {
     use super::*;
 
     /// POINTLOOM_SCAN=<file> POINTLOOM_FAMILY=HEA: seeds, time and what a batch finds.
+    /// POINTLOOM_SCAN=<file> POINTLOOM_PROJECT=<saved project>: the pipes of the project before and after `refit_pipe`.
+    #[test]
+    #[ignore]
+    fn real_scan_pipe_refit() {
+        let (Ok(scan), Ok(project)) = (std::env::var("POINTLOOM_SCAN"), std::env::var("POINTLOOM_PROJECT")) else { return };
+        let cloud = Cloud::load(&[scan.into()], &AtomicBool::new(false), &|_, _| {}).unwrap();
+        let project = crate::processing::project::load(&std::fs::read_to_string(project).unwrap(), cloud.origin).unwrap();
+        let keep = |_: &[f32; 3]| true;
+        let mut all: Vec<[f64; 4]> = Vec::new();
+        for m in project.members.iter().filter(|m| m.role == Role::Pipe) {
+            let before = pipe_quality(&cloud, m, 0.01, &keep);
+            let mut n = m.clone();
+            refit_pipe(&cloud, &mut n, 0.01, &keep);
+            println!("{} -> {}  len {:.2}  rms {:.1} -> {:.1} mm  seen {:.0} -> {:.0} %", m.item.name, n.item.name, n.length, before.0 * 1000.0, n.rms * 1000.0, before.1 * 100.0, n.covered * 100.0);
+            all.push([before.0 * 1000.0, n.rms * 1000.0, before.1 * 100.0, n.covered * 100.0]);
+        }
+        let median = |k: usize| {
+            let mut v: Vec<f64> = all.iter().map(|a| a[k]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!("{} pipes, median rms {:.1} -> {:.1} mm, seen {:.0} -> {:.0} %", all.len(), median(0), median(1), median(2), median(3));
+    }
+
     #[test]
     #[ignore]
     fn real_scan_steel_batch() {
@@ -358,6 +478,19 @@ mod tests {
     fn member(family: Family, role: Role, name: &str, start: [f64; 3], axis: [f64; 3], length: f64) -> Member {
         let item = family.items().into_iter().find(|i| i.name == name).unwrap();
         Member { role, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None }
+    }
+
+    #[test]
+    fn a_pipe_detected_off_its_points_is_fitted_back() {
+        // a 219.1 mm pipe along x, seen from above
+        let r = 0.10955;
+        let points = (0..600).flat_map(|i| (0..60).map(move |j| (i as f64 * 0.005, j as f64 / 59.0 * std::f64::consts::PI))).map(|(x, a)| crate::processing::cloud::Pt { pos: [x as f32, (r * a.cos()) as f32, (r * a.sin()) as f32], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] }).collect();
+        let cloud = Cloud::from_points(points);
+        // as detected: 2 cm to the side
+        let mut m = member(Family::Pipe, Role::Pipe, "DN200", [0.0, 0.02, 0.0], [1.0, 0.0, 0.0], 3.0);
+        refit_pipe(&cloud, &mut m, 0.01, &|_| true);
+        assert!(m.start[1].abs() < 0.004 && m.start[2].abs() < 0.004, "{:?}", m.start);
+        assert!(m.rms < 0.004 && m.covered > 0.4 && m.covered < 0.65, "{} {}", m.rms, m.covered);
     }
 
     #[test]
