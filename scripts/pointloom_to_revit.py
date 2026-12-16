@@ -21,7 +21,7 @@ clr.AddReference('RevitAPI')
 # named one by one: pythonnet's "import *" misses the types not touched yet
 from Autodesk.Revit.DB import (BuiltInCategory, BuiltInParameter, CurveLoop, ElementTransformUtils, FamilySymbol,
                                FilteredElementCollector, Floor, FloorType, Level, Line, RoutingPreferenceRuleGroupType,
-                               StorageType, Wall, WallType, XYZ)
+                               StorageType, Wall, WallType, WallUtils, XYZ)
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Plumbing import Pipe, PipeType, PipingSystemType
 from Autodesk.Revit.DB.Structure import StructuralType
@@ -353,7 +353,11 @@ try:
                 a, b = pt(w["a"], shift), pt(w["b"], shift)
                 wall = Wall.Create(doc, Line.CreateBound(XYZ(a.X, a.Y, a.Z), XYZ(b.X, b.Y, a.Z)), wt.Id, level.Id, w["height"] * FEET, a.Z - level.Elevation, False, False)
                 nw += 1
-                # doors and windows as rectangular openings cut in the wall
+                # doors and windows as rectangular openings cut in the wall; a wall with openings is not joined at its
+                # ends, else Revit may fail to keep the joins once the openings are cut and undo the whole import
+                if w.get("openings"):
+                    WallUtils.DisallowWallJoinAtEnd(wall, 0)
+                    WallUtils.DisallowWallJoinAtEnd(wall, 1)
                 for o in w.get("openings", []):
                     try:
                         doc.Regenerate()

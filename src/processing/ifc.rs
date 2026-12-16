@@ -180,17 +180,20 @@ fn solid(o: &Object, room: P) -> Tris {
     }
 }
 
-/// The profile of a catalogue item, as IFC's parameterised profile.
+/// The profile of a catalogue item, as IFC's parameterised profile. Its position is written out: IFC4 lets it be left
+/// out, but Revit then builds the element with no shape at all.
 fn profile(f: &mut File, it: &Item) -> usize {
     let n = text(&it.name);
+    let p2 = f.add("IFCCARTESIANPOINT((0.,0.))");
+    let at = format!("#{}", f.add(format!("IFCAXIS2PLACEMENT2D(#{p2},$)")));
     f.add(match it.sec {
-        Section::Circle { d } => format!("IFCCIRCLEPROFILEDEF(.AREA.,'{n}',$,{})", r(d / 2.0)),
-        Section::I { h, b, tw, tf } => format!("IFCISHAPEPROFILEDEF(.AREA.,'{n}',$,{},{},{},{},$,$,$)", r(b), r(h), r(tw), r(tf)),
-        Section::U { h, b, tw, tf } => format!("IFCUSHAPEPROFILEDEF(.AREA.,'{n}',$,{},{},{},{},$,$,$)", r(h), r(b), r(tw), r(tf)),
-        Section::L { h, b, t } => format!("IFCLSHAPEPROFILEDEF(.AREA.,'{n}',$,{},{},{},$,$,$)", r(h), r(b), r(t)),
-        Section::Rect { w, h } => format!("IFCRECTANGLEPROFILEDEF(.AREA.,'{n}',$,{},{})", r(w), r(h)),
-        Section::Tube { d, t } => format!("IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,'{n}',$,{},{})", r(d / 2.0), r(t)),
-        Section::Box { w, h, t } => format!("IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,'{n}',$,{},{},{},$,$)", r(w), r(h), r(t)),
+        Section::Circle { d } => format!("IFCCIRCLEPROFILEDEF(.AREA.,'{n}',{at},{})", r(d / 2.0)),
+        Section::I { h, b, tw, tf } => format!("IFCISHAPEPROFILEDEF(.AREA.,'{n}',{at},{},{},{},{},$,$,$)", r(b), r(h), r(tw), r(tf)),
+        Section::U { h, b, tw, tf } => format!("IFCUSHAPEPROFILEDEF(.AREA.,'{n}',{at},{},{},{},{},$,$,$)", r(h), r(b), r(tw), r(tf)),
+        Section::L { h, b, t } => format!("IFCLSHAPEPROFILEDEF(.AREA.,'{n}',{at},{},{},{},$,$,$)", r(h), r(b), r(t)),
+        Section::Rect { w, h } => format!("IFCRECTANGLEPROFILEDEF(.AREA.,'{n}',{at},{},{})", r(w), r(h)),
+        Section::Tube { d, t } => format!("IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,'{n}',{at},{},{})", r(d / 2.0), r(t)),
+        Section::Box { w, h, t } => format!("IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,'{n}',{at},{},{},{},$,$)", r(w), r(h), r(t)),
     })
 }
 
@@ -242,11 +245,20 @@ pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], orig
     for obj in objects.iter().filter(|o| !matches!(o.shape, Shape::Pipe { .. })) {
         let mut t = solid(obj, room);
         t.pts.iter_mut().for_each(|p| p[2] -= level);
-        let coords: Vec<String> = t.pts.iter().map(|p| format!("({},{},{})", r(p[0]), r(p[1]), r(p[2]))).collect();
-        let list = f.add(format!("IFCCARTESIANPOINTLIST3D(({}))", coords.join(",")));
-        let faces: Vec<String> = t.idx.iter().map(|i| format!("({},{},{})", i[0] + 1, i[1] + 1, i[2] + 1)).collect();
-        let set = f.add(format!("IFCTRIANGULATEDFACESET(#{list},$,.T.,({}),$)", faces.join(",")));
-        let shape = f.add(format!("IFCSHAPEREPRESENTATION(#{body},'Body','Tessellation',(#{set}))"));
+        // a faceted brep, not a triangulated face set: Revit's IFC import shows the latter as nothing
+        let pts: Vec<usize> = t.pts.iter().map(|p| f.point(*p)).collect();
+        let faces: Vec<String> = t
+            .idx
+            .iter()
+            .map(|i| {
+                let lp = f.add(format!("IFCPOLYLOOP((#{},#{},#{}))", pts[i[0] as usize], pts[i[1] as usize], pts[i[2] as usize]));
+                let bound = f.add(format!("IFCFACEOUTERBOUND(#{lp},.T.)"));
+                format!("#{}", f.add(format!("IFCFACE((#{bound}))")))
+            })
+            .collect();
+        let shell = f.add(format!("IFCCLOSEDSHELL(({}))", faces.join(",")));
+        let set = f.add(format!("IFCFACETEDBREP(#{shell})"));
+        let shape = f.add(format!("IFCSHAPEREPRESENTATION(#{body},'Body','Brep',(#{set}))"));
         let def = f.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape}))"));
         let place = f.placement(Some(storey_place), [0.0; 3]);
         let (class, tail, name) = entity(obj);
@@ -256,6 +268,8 @@ pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], orig
     let pipes: Vec<Member> = objects.iter().filter_map(|o| super::fit::detected_pipe(o)).collect();
     let up = f.add("IFCDIRECTION((0.,0.,1.))");
     for m in members.iter().chain(&pipes) {
+        // the holes of a slab: their profiles and where they stand, voided after the slab is written
+        let mut slab_holes: Vec<usize> = Vec::new();
         let solid = if m.role == Role::Slab && m.outline.first().is_some_and(|r| r.len() >= 3) {
             // a floor with its own outline: the polygon lies flat on the top face and is extruded down by the thickness
             let Section::Rect { h: thick, .. } = m.item.sec else { continue };
@@ -265,19 +279,20 @@ pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], orig
                 lines.push(f.add(format!("IFCPOLYLINE(({}))", pts.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(","))));
             }
             let name = text(&m.item.name);
-            let prof = if lines.len() == 1 {
-                f.add(format!("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'{name}',#{})", lines[0]))
-            } else {
-                // the first ring is the outside, the others are holes
-                let outer = f.add(format!("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'{name}',#{})", lines[0]));
-                let holes: Vec<usize> = lines[1..].iter().map(|l| f.add(format!("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{l})"))).collect();
-                f.add(format!("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,'{name}',#{outer},({}))", holes.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(",")))
-            };
-            let loc = f.point([m.start[0], m.start[1], m.start[2] + thick / 2.0 - level]);
+            // the first ring is the outside; the others are holes, cut as openings: Revit's IFC import gives a
+            // profile with voids no shape at all
+            let prof = f.add(format!("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'{name}',#{})", lines[0]));
             let ax = f.add("IFCDIRECTION((0.,0.,1.))");
             let xd = f.add(format!("IFCDIRECTION(({},{},0.))", r(m.axis[0]), r(m.axis[1])));
-            let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
             let down = f.add("IFCDIRECTION((0.,0.,-1.))");
+            for l in &lines[1..] {
+                let hole = f.add(format!("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{l})"));
+                let loc = f.point([m.start[0], m.start[1], m.start[2] + thick / 2.0 + 0.05 - level]);
+                let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
+                slab_holes.push(f.add(format!("IFCEXTRUDEDAREASOLID(#{hole},#{pos},#{down},{})", r(thick + 0.1))));
+            }
+            let loc = f.point([m.start[0], m.start[1], m.start[2] + thick / 2.0 - level]);
+            let pos = f.add(format!("IFCAXIS2PLACEMENT3D(#{loc},#{ax},#{xd})"));
             f.add(format!("IFCEXTRUDEDAREASOLID(#{prof},#{pos},#{down},{})", r(thick)))
         } else {
             let prof = profile(&mut f, &m.item);
@@ -301,6 +316,15 @@ pub fn write(objects: &[&Object], members: &[Member], fittings: &[Fitting], orig
         let about = format!("Fitted to the scan, RMS {:.1} mm, outline seen {:.0} %, length {:.3} m", m.rms * 1000.0, m.covered * 100.0, m.length);
         let element = f.add(format!("{class}('{guid}',$,'{}','{}',$,#{place},#{def},$,{tail})", text(&m.item.name), text(&about)));
         elements.push(element);
+        for solid in slab_holes {
+            let shape = f.add(format!("IFCSHAPEREPRESENTATION(#{body},'Body','SweptSolid',(#{solid}))"));
+            let def = f.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape}))"));
+            let place = f.placement(Some(storey_place), [0.0; 3]);
+            let guid = g(&mut f);
+            let hole = f.add(format!("IFCOPENINGELEMENT('{guid}',$,'Slab opening',$,$,#{place},#{def},$,.OPENING.)"));
+            let guid = g(&mut f);
+            f.add(format!("IFCRELVOIDSELEMENT('{guid}',$,$,$,#{element},#{hole})"));
+        }
         // doors and windows: a box through the wall, voiding it
         if let Section::Rect { h: thick, .. } = m.item.sec {
             for o in super::openings::rects(m) {
@@ -429,7 +453,7 @@ mod tests {
         let elbow = Fitting::Elbow { item: beam.item.clone(), start: [0.0, 0.0, 3.0], dir: [1.0, 0.0, 0.0], centre: [0.0, 0.3, 3.0], normal: [0.0, 0.0, 1.0], angle: 1.5 };
         write(&objs.iter().collect::<Vec<_>>(), &[beam, l], &[elbow], [436000.0, 919000.0, 12.0], &path).unwrap();
         let s = std::fs::read_to_string(&path).unwrap();
-        for class in ["IFCPROJECT(", "IFCSITE(", "IFCBUILDING(", "IFCBUILDINGSTOREY(", "IFCWALL(", "IFCSLAB(", "IFCDOOR(", "IFCBUILDINGELEMENTPROXY(", "IFCPIPESEGMENT(", "IFCBEAM(", "IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,'Slab 20 cm'", "IFCISHAPEPROFILEDEF(.AREA.,'HEB 200'", "IFCCIRCLEPROFILEDEF(.AREA.,'DN200'", "IFCEXTRUDEDAREASOLID(", "IFCREVOLVEDAREASOLID(", "IFCPIPEFITTING("] {
+        for class in ["IFCPROJECT(", "IFCSITE(", "IFCBUILDING(", "IFCBUILDINGSTOREY(", "IFCWALL(", "IFCSLAB(", "IFCDOOR(", "IFCBUILDINGELEMENTPROXY(", "IFCPIPESEGMENT(", "IFCBEAM(", "IFCOPENINGELEMENT(", "'Slab opening'", "IFCFACETEDBREP(", "IFCISHAPEPROFILEDEF(.AREA.,'HEB 200',#", "IFCCIRCLEPROFILEDEF(.AREA.,'DN200',#", "IFCEXTRUDEDAREASOLID(", "IFCREVOLVEDAREASOLID(", "IFCPIPEFITTING("] {
             assert!(s.contains(class), "{class}");
         }
         // every #n that is used was defined, and defined once
