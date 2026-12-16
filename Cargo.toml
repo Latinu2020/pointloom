@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "pointloom"
 version = "2.5.0"
 edition = "2021"
