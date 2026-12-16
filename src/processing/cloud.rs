@@ -9,6 +9,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// Scans above this many points are thinned evenly while reading; the GUI lets the user raise it (20 bytes a point).
 pub static MAX_POINTS: AtomicU64 = AtomicU64::new(8_000_000);
 
+/// What one loaded point costs in memory at its peak, with room to spare: a 61.7 M point scan loaded and extracted
+/// in a chain peaked at 1.9 GB (31 bytes a point).
+const BYTES_PER_POINT: u64 = 40;
+
+/// The physical memory free now, in bytes.
+#[cfg(windows)]
+fn free_memory() -> Option<u64> {
+    #[repr(C)]
+    struct Status {
+        length: u32,
+        load: u32,
+        total: u64,
+        avail: u64,
+        rest: [u64; 5],
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(s: *mut Status) -> i32;
+    }
+    let mut s = Status { length: std::mem::size_of::<Status>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+    // SAFETY: s is a MEMORYSTATUSEX with its length set, as the call asks
+    (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s.avail)
+}
+#[cfg(not(windows))]
+fn free_memory() -> Option<u64> {
+    None
+}
+
 /// One point, laid out as the graphics card reads it (20 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -237,7 +264,10 @@ impl Cloud {
         }
         ensure!(total > 0, tr!("Fișierele nu conțin puncte.", "The files contain no points."));
         let origin: [f64; 3] = std::array::from_fn(|k| ((lo[k] + hi[k]) * 0.5).floor());
-        let stride = total.div_ceil(MAX_POINTS.load(Ordering::Relaxed)).max(1);
+        // never more points than the free memory holds: past it the program would stop with no word (the panel then
+        // shows fewer Used than Points)
+        let room = free_memory().map_or(u64::MAX, |b| b / 10 * 6 / BYTES_PER_POINT);
+        let stride = total.div_ceil(MAX_POINTS.load(Ordering::Relaxed).min(room).max(1_000_000)).max(1);
         let done = AtomicU64::new(0);
 
         let parts: Result<Vec<Vec<Raw>>> = paths
@@ -356,6 +386,12 @@ mod tests {
 
     fn key(p: &Pt) -> [u32; 4] {
         [p.pos[0].to_bits(), p.pos[1].to_bits(), p.pos[2].to_bits(), p.rgb[0] as u32]
+    }
+
+    #[test]
+    fn free_memory_is_read() {
+        let b = free_memory().expect("free memory");
+        assert!(b > 100 << 20 && b < 1 << 50, "{b}");
     }
 
     #[test]
