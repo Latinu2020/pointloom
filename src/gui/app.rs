@@ -24,6 +24,7 @@ enum Tool {
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Pipes,
+    Walls,
     Steel,
     Slabs,
 }
@@ -74,7 +75,7 @@ pub struct App {
     adopt_pending: bool,
     /// the slabs were asked for while the detection was still to run
     slabs_pending: bool,
-    /// stages of a chained extraction still to run: pipes, steel, slabs (taken from the back)
+    /// stages of a chained extraction still to run: pipes, walls, steel, slabs (taken from the back)
     chain: Vec<Stage>,
     /// how many elements the chain started with
     chain_from: Option<usize>,
@@ -474,7 +475,7 @@ impl App {
         if self.cloud.is_none() || self.job.is_some() {
             return;
         }
-        self.chain = vec![Stage::Slabs, Stage::Steel, Stage::Pipes];
+        self.chain = vec![Stage::Slabs, Stage::Steel, Stage::Walls, Stage::Pipes];
         self.chain_from = Some(self.model.members.len());
         self.chain_next();
     }
@@ -497,7 +498,7 @@ impl App {
                     let roles: Vec<String> = self.model.members.iter().map(|m| format!("{:?} {} {:.2}", m.role, m.item.name, m.length)).collect();
                     let _ = std::fs::write(out, format!("{n} new, {} fittings\n{}\n", self.model.fittings.len(), roles.join("\n")));
                 }
-                self.message = tr!(format!("Gata: {n} elemente noi (țevi, oțel, plăci).{note} Verifică-le și corectează."), format!("Done: {n} new elements (pipes, steel, slabs).{note} Check them and correct.")).into();
+                self.message = tr!(format!("Gata: {n} elemente noi (țevi, pereți, oțel, plăci).{note} Verifică-le și corectează."), format!("Done: {n} new elements (pipes, walls, steel, slabs).{note} Check them and correct.")).into();
             }
             return;
         };
@@ -511,6 +512,13 @@ impl App {
                     return self.find();
                 }
                 self.adopt();
+                self.chain_next();
+            }
+            Stage::Walls => {
+                if let Some(d) = &self.detection {
+                    let shift = [0, 1, 2].map(|k| d.origin[k] - cloud.origin[k]);
+                    self.model.adopt_walls(&d.objects, shift, d.spacing as f64);
+                }
                 self.chain_next();
             }
             Stage::Steel => {

@@ -601,6 +601,87 @@ pub fn detected_pipe(o: &super::detect::Object) -> Option<Member> {
     Some(Member { role: Role::Pipe, item, start: a, axis, xdir, length, rms: o.rms as f64, covered: 1.0, outline: Vec::new(), alt: None })
 }
 
+/// A wall face or a whole wall in plan: its direction, where it is across it, and its extent along it and upwards.
+struct Face {
+    d: [f64; 2],
+    across: f64,
+    t: [f64; 2],
+    z: [f64; 2],
+    thick: Option<f64>,
+    rms: f64,
+    points: f64,
+}
+
+/// The walls of the detected vertical planes at least 1 m long and 2 m high (lower ones are mostly cars and
+/// furniture). Two faces of the same stretch, 8 to 60 cm apart, make one wall of that thickness; a face seen from one
+/// side only gets `thick` and stays on the face. `spacing` (m) is that of the detection's points.
+pub fn detected_walls(objects: &[super::detect::Object], shift: [f64; 3], thick: f64, spacing: f64) -> Vec<Member> {
+    use super::detect::{Kind, Shape};
+    let mut faces: Vec<Face> = objects
+        .iter()
+        .filter(|o| o.kind == Kind::Wall)
+        .filter_map(|o| {
+            let Shape::Plane { corners } = o.shape else { return None };
+            let c = corners.map(|c| [0, 1, 2].map(|k| c[k] as f64 + shift[k]));
+            // the longer of the level edges of the rectangle gives the direction
+            let e = [sub(c[1], c[0]), sub(c[3], c[0])].into_iter().max_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])))?;
+            let len = e[0].hypot(e[1]);
+            let d = [e[0] / len, e[1] / len];
+            let range = |f: &dyn Fn(&P3) -> f64| c.iter().map(f).fold([f64::MAX, f64::MIN], |r, v| [r[0].min(v), r[1].max(v)]);
+            let t = range(&|p| p[0] * d[0] + p[1] * d[1]);
+            let z = range(&|p| p[2]);
+            let across = c.iter().map(|p| p[1] * d[0] - p[0] * d[1]).sum::<f64>() / 4.0;
+            (t[1] - t[0] >= 1.0 && z[1] - z[0] >= 2.0).then_some(Face { d, across, t, z, thick: None, rms: o.rms as f64, points: o.points as f64 })
+        })
+        .collect();
+    // the biggest first: the others join it
+    faces.sort_by(|a, b| b.points.total_cmp(&a.points));
+    let mut walls: Vec<Face> = Vec::new();
+    'next: for f in faces {
+        for w in &mut walls {
+            let same = f.d[0] * w.d[0] + f.d[1] * w.d[1];
+            if same.abs() < 0.996 {
+                continue;
+            }
+            // the face in the wall's own direction
+            let (across, t) = if same > 0.0 { (f.across, f.t) } else { (-f.across, [-f.t[1], -f.t[0]]) };
+            let gap = across - w.across;
+            let over = |a: [f64; 2], b: [f64; 2]| a[1].min(b[1]) - a[0].max(b[0]) > 0.5 * (a[1] - a[0]).min(b[1] - b[0]);
+            if gap.abs() > 0.6 || !over(t, w.t) || !over(f.z, w.z) {
+                continue;
+            }
+            if gap.abs() >= 0.08 && w.thick.is_none() {
+                (w.thick, w.across) = (Some(gap.abs()), w.across + gap / 2.0);
+            }
+            w.t = [w.t[0].min(t[0]), w.t[1].max(t[1])];
+            w.z = [w.z[0].min(f.z[0]), w.z[1].max(f.z[1])];
+            w.points += f.points;
+            continue 'next;
+        }
+        walls.push(f);
+    }
+    walls
+        .into_iter()
+        .map(|w| {
+            let (len, height, mid) = (w.t[1] - w.t[0], w.z[1] - w.z[0], (w.t[0] + w.t[1]) / 2.0);
+            let thick = w.thick.unwrap_or(thick);
+            let item = Item { name: format!("{} {:.0} cm", tr!("Perete", "Wall"), thick * 100.0), sec: Section::Rect { w: len, h: thick } };
+            let start = [w.d[0] * mid - w.d[1] * w.across, w.d[1] * mid + w.d[0] * w.across, w.z[0]];
+            let faces = if w.thick.is_some() { 2.0 } else { 1.0 };
+            let covered = (w.points * spacing * spacing / (faces * len * height)).min(1.0);
+            Member { role: Role::Wall, item, start, axis: [0.0, 0.0, 1.0], xdir: [w.d[0], w.d[1], 0.0], length: height, rms: w.rms, covered, outline: Vec::new(), alt: None }
+        })
+        .collect()
+}
+
+/// True when two walls are the same stretch of wall.
+pub fn same_wall(a: &Member, b: &Member) -> bool {
+    let (d, e) = (a.xdir, sub(b.start, a.start));
+    let width = |m: &Member| if let Section::Rect { w, .. } = m.item.sec { w } else { 0.0 };
+    a.role == Role::Wall && b.role == Role::Wall && dot(d, b.xdir).abs() > 0.99 && (e[1] * d[0] - e[0] * d[1]).abs() < 0.2
+        && (e[0] * d[0] + e[1] * d[1]).abs() < 0.5 * width(a).max(width(b)) && e[2].abs() < 1.0
+}
+
 /// True when `a` lies along `b`: parallel, on its axis, and over half of the shorter one's length shared.
 pub fn same_run(a: &Member, b: &Member) -> bool {
     if dot(a.axis, b.axis).abs() < 0.98 {
@@ -743,7 +824,19 @@ pub fn straighten(m: &mut Member, max_shift: f64) {
 
 /// The plan angle of a level element, `None` for a sloped or vertical one and for a slab.
 fn heading(m: &Member) -> Option<f64> {
+    if m.role == Role::Wall {
+        // a wall stands: its run is across the section
+        return Some(m.xdir[1].atan2(m.xdir[0]));
+    }
     (m.role != Role::Slab && m.axis[2].abs() < 0.1).then(|| m.axis[1].atan2(m.axis[0]))
+}
+
+/// How far the element runs in plan.
+fn run_length(m: &Member) -> f64 {
+    match m.item.sec {
+        Section::Rect { w, .. } if m.role == Role::Wall => w,
+        _ => m.length,
+    }
 }
 
 /// The turn from `a` to `b`, taking directions a right angle apart as the same: within ±45°.
@@ -755,7 +848,7 @@ fn quarter_turn(a: f64, b: f64) -> f64 {
 /// The direction of the building's axes (radians, modulo a right angle): the one most of the level elements' length
 /// follows. `None` when fewer than three, or less than 30 % of the length, agree within 1.5°.
 pub fn building_axis<'a>(members: impl IntoIterator<Item = &'a Member>) -> Option<f64> {
-    let level: Vec<(f64, f64)> = members.into_iter().filter_map(|m| Some((heading(m)?, m.length))).collect();
+    let level: Vec<(f64, f64)> = members.into_iter().filter_map(|m| Some((heading(m)?, run_length(m)))).collect();
     let total: f64 = level.iter().map(|e| e.1).sum();
     let near = |a: f64| level.iter().filter(move |e| quarter_turn(a, e.0).abs() < 1.5f64.to_radians());
     let (a, length) = level.iter().map(|e| (e.0, near(e.0).map(|f| f.1).sum::<f64>())).max_by(|x, y| x.1.total_cmp(&y.1))?;
@@ -770,15 +863,15 @@ pub fn building_axis<'a>(members: impl IntoIterator<Item = &'a Member>) -> Optio
 pub fn align(m: &mut Member, axis: f64, max_shift: f64) -> bool {
     let Some(a) = heading(m) else { return false };
     let turn = quarter_turn(a, axis);
-    let half = m.length / 2.0;
+    let half = run_length(m) / 2.0;
     if turn.abs() < 1e-9 || turn.abs() > 1.5f64.to_radians() || half * turn.abs() > max_shift {
         return false;
     }
     let (s, c) = turn.sin_cos();
     let spin = |v: P3| [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]];
-    let mid = add(m.start, mul(m.axis, half));
+    let mid = add(m.start, mul(m.axis, m.length / 2.0));
     (m.axis, m.xdir) = (spin(m.axis), spin(m.xdir));
-    m.start = sub(mid, mul(m.axis, half));
+    m.start = sub(mid, mul(m.axis, m.length / 2.0));
     true
 }
 
@@ -1321,6 +1414,20 @@ mod tests {
         assert!(align(&mut all[3], axis, 0.05) && !align(&mut all[4], axis, 0.05));
         assert!(quarter_turn(heading(&all[3]).unwrap(), axis).abs() < 1e-9);
         assert!(building_axis(&all[3..]).is_none());
+    }
+
+    #[test]
+    fn two_faces_make_one_wall_and_low_planes_none() {
+        use crate::processing::detect::{Kind, Object, Shape};
+        // a 4 m face at y = 0 and y = 0.3, and a 1.5 m high one (a car)
+        let face = |y: f32, h: f32| Object { kind: Kind::Wall, shape: Shape::Plane { corners: [[0.0, y, 0.0], [4.0, y, 0.0], [4.0, y, h], [0.0, y, h]] }, points: 500, rms: 0.01 };
+        let walls = detected_walls(&[face(0.0, 3.0), face(0.3, 3.0), face(5.0, 1.5)], [10.0, 20.0, 0.0], 0.2, 0.1);
+        assert_eq!(walls.len(), 1);
+        let w = &walls[0];
+        let Section::Rect { w: len, h } = w.item.sec else { panic!() };
+        assert!((len - 4.0).abs() < 1e-6 && (h - 0.3).abs() < 1e-6 && (w.length - 3.0).abs() < 1e-6, "{len} {h} {}", w.length);
+        assert!((w.start[0] - 12.0).abs() < 1e-6 && (w.start[1] - 20.15).abs() < 1e-6, "{:?}", w.start);
+        assert!(same_wall(w, w));
     }
 
     #[test]

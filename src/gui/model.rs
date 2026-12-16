@@ -424,6 +424,18 @@ impl Modeller {
         self.inset = None;
     }
 
+    /// Takes the detected walls as modelled walls (in the section box, when it is on), leaving out those already there.
+    pub fn adopt_walls(&mut self, objects: &[Object], shift: [f64; 3], spacing: f64) {
+        let new: Vec<Member> = fit::detected_walls(objects, shift, 0.2, spacing).into_iter().filter(|m| self.mid_inside(m) && !self.members.iter().any(|e| fit::same_wall(m, e))).collect();
+        if new.is_empty() {
+            return;
+        }
+        self.keep();
+        self.members.extend(new);
+        self.selected = None;
+        self.inset = None;
+    }
+
     /// Puts the elements that run nearly along or across the building's axes exactly onto them; those already in a
     /// fitting stay. A pipe moves only while its points still lie on it.
     pub fn align(&mut self, cloud: &Cloud) {
@@ -435,7 +447,8 @@ impl Modeller {
             if m.role == Role::Pipe {
                 crate::processing::place::align_pipe(cloud, m, axis, tol, &inside);
             } else {
-                fit::align(m, axis, 0.02);
+                // a detected wall is rough: it may turn further
+                fit::align(m, axis, if m.role == Role::Wall { 0.15 } else { 0.02 });
             }
         }
     }
