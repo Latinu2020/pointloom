@@ -211,7 +211,11 @@ impl App {
         self.job = Some(Job { cancel: cancel.clone(), state: state.clone(), rx });
         self.failed = false;
         std::thread::spawn(move || {
-            let r = f(&cancel, &|p, m| *state.lock().unwrap() = (p, m.to_string()));
+            // a fault in the work is reported, with its cause, instead of ending the work silently
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&cancel, &|p, m| *state.lock().unwrap_or_else(|e| e.into_inner()) = (p, m.to_string())))).unwrap_or_else(|e| {
+                let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                Err(anyhow::anyhow!("{} {why}", tr!("Eroare internă:", "Internal error:")))
+            });
             let _ = tx.send(r);
         });
     }
@@ -684,9 +688,11 @@ impl App {
             if self.restorable.take().is_some() {
                 let _ = std::fs::rename(&path, path.with_extension("bak"));
             }
-            let ok = path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, &text).is_ok();
+            let ok = path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && crate::processing::project::write_whole(&path, &text).is_ok();
             if ok {
                 self.autosaved.1 = text;
+            } else if !self.message.starts_with(tr!("Nu pot salva", "Cannot save")) {
+                self.message = tr!(format!("Nu pot salva lucrul în {}", path.display()), format!("Cannot save the work to {}", path.display()));
             }
         }
     }
@@ -723,7 +729,8 @@ impl App {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        std::fs::write(path, text).map_err(|e| e.to_string())?;
+        // Revit may read it at any moment: it is never seen half written
+        crate::processing::project::write_whole(path, &text).map_err(|e| e.to_string())?;
         let script = path.with_file_name("pointloom_to_revit.py");
         std::fs::write(&script, include_str!("../../scripts/pointloom_to_revit.py")).map_err(|e| e.to_string())?;
         // the File Path node of the graph starts on this file (JSON: backslashes doubled); Browse picks another
@@ -847,7 +854,7 @@ impl App {
             egui::TopBottomPanel::bottom("go").frame(egui::Frame::none()).show_separator_line(false).show_inside(ui, |ui| {
                 ui.add_space(8.0);
                 if let Some(j) = &self.job {
-                    let (f, m) = j.state.lock().unwrap().clone();
+                    let (f, m) = j.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     ui.label(RichText::new(m).color(p.dim));
                     ui.add(egui::ProgressBar::new(f).desired_height(6.0).fill(p.accent));
                     if ui.add_sized([ui.available_width(), 38.0], egui::Button::new(tr!(format!("{}  Oprește", icon::STOP), format!("{}  Stop", icon::STOP)))).clicked() {

@@ -112,6 +112,13 @@ pub fn load(text: &str, origin: [f64; 3]) -> Result<Project, String> {
     Ok(p)
 }
 
+/// Writes `text` to a file beside `path`, then puts it in its place: a crash while writing leaves the old file whole.
+pub fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Where the project of a scan is saved by itself as you work: one file per set of scan files.
 pub fn autosave_path(files: &[PathBuf]) -> Option<PathBuf> {
     // FNV-1a over the file paths: the same scan always lands on the same file
@@ -127,6 +134,16 @@ pub fn autosave_path(files: &[PathBuf]) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::processing::catalog::Family;
+
+    #[test]
+    fn a_file_is_replaced_whole() {
+        let path = std::env::temp_dir().join(format!("pointloom_whole_{}.pointloom", std::process::id()));
+        write_whole(&path, "old").unwrap();
+        write_whole(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(!path.with_extension("tmp").exists());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_project_reads_back_as_it_was_written() {
