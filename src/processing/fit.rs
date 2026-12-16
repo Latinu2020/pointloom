@@ -706,12 +706,13 @@ pub fn ports(f: &Fitting) -> Vec<P3> {
 
 /// How much an element needs a look: 0 good, 1 check it, 2 poor. From how much of it the scan shows and how close
 /// the points lie (the limits grow with the size); a slab's `covered` is only how rectangular it is, so it is not used.
+/// A scan from one side shows at most about half of a section, so only well under that is weak.
 pub fn grade(m: &Member) -> u8 {
-    let limit = (0.015 * m.item.sec.diag()).max(0.008);
+    let limit = (0.02 * m.item.sec.diag()).max(0.015);
     let by_rms = if m.rms > 2.0 * limit { 2 } else if m.rms > limit { 1 } else { 0 };
     let (poor, weak) = match m.role {
-        Role::Pipe => (0.25, 0.5),
-        Role::Beam | Role::Column => (0.35, 0.5),
+        Role::Pipe => (0.25, 0.4),
+        Role::Beam | Role::Column => (0.25, 0.35),
         Role::Wall | Role::Slab => (0.0, 0.0),
     };
     by_rms.max(if m.covered < poor { 2 } else if m.covered < weak { 1 } else { 0 })
@@ -1259,6 +1260,8 @@ mod tests {
         sloped.axis = unit([1.0, 0.0, 0.05]);
         straighten(&mut sloped, 0.01);
         assert!(sloped.axis[2] > 0.04);
+        assert_eq!(grade(&m), 0);
+        m.covered = 0.45; // seen from one side: fine
         assert_eq!(grade(&m), 0);
         m.covered = 0.1;
         assert_eq!(grade(&m), 2);
