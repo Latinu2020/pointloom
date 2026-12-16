@@ -247,6 +247,30 @@ impl App {
                 *self.model.quality_colours() = !on;
             }
         });
+        let has = !self.model.members.is_empty() && self.cloud.is_some();
+        group(ui, p, tr!("Precizie (LOA)", "Accuracy (LOA)"), |ui| {
+            if big(ui, p, icon::TARGET, tr!("Potrivire fină", "Fine fit"), tr!("Potrivește din nou țevile pe toate punctele lor", "Fits the pipes again on all their points"), idle && has && self.model.pipes() > 0, false) {
+                if let Some(c) = self.cloud.clone() {
+                    self.model.fine_fit(&c);
+                    if self.map {
+                        self.show_map(true);
+                    }
+                }
+            }
+            if big(ui, p, icon::PAINT_BUCKET, tr!("Harta abaterilor", "Deviation map"), tr!("Punctele colorate după distanța până la element", "The points coloured by their distance to the element"), idle && (has || self.map), self.map) {
+                self.show_map(!self.map);
+            }
+            if big(ui, p, icon::TABLE, tr!("Raport", "Report"), tr!("Tabel CSV: abaterea și nivelul LOA pe fiecare element", "A CSV table: deviation and LOA level of each element"), idle && has, false) {
+                self.save_report();
+            }
+        });
+        if self.map {
+            ui.vertical(|ui| {
+                for (c, name) in crate::processing::loa::COLOURS.iter().zip(["≤ 5 mm", "5–15 mm", "15–50 mm"]) {
+                    ui.label(RichText::new(format!("■ {name}")).size(11.5).color(Color32::from_rgb(c.1[0], c.1[1], c.1[2])));
+                }
+            });
+        }
     }
 
     fn export_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {

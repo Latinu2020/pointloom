@@ -434,6 +434,28 @@ impl Modeller {
         &mut self.by_quality
     }
 
+    /// Fits every pipe that is in no fitting finely on its points.
+    pub fn fine_fit(&mut self, cloud: &Cloud) {
+        let inside = self.batch().keep();
+        let ports: Vec<[f64; 3]> = self.fittings.iter().flat_map(fit::ports).collect();
+        let mut members = self.members.clone();
+        let (mut better, mut joined) = (0, 0);
+        for m in members.iter_mut().filter(|m| m.role == Role::Pipe) {
+            if ports.iter().any(|&p| fit::ends_at(m, p)) {
+                joined += 1;
+            } else if crate::processing::loa::fine_pipe(cloud, m, &inside) {
+                (m.rms, m.covered) = crate::processing::place::pipe_quality(cloud, m, self.tol_mm as f64 / 1000.0, &inside);
+                better += 1;
+            }
+        }
+        if better > 0 {
+            self.keep();
+            self.members = members;
+            self.inset = None;
+        }
+        self.said = tr!(format!("{better} țevi potrivite mai fin; {joined} cu racorduri au rămas cum erau."), format!("{better} pipes fitted more finely; {joined} with fittings left as they were.")).into();
+    }
+
     /// Takes the detected walls as modelled walls (in the section box, when it is on), leaving out those already there.
     pub fn adopt_walls(&mut self, objects: &[Object], shift: [f64; 3], spacing: f64) {
         let new: Vec<Member> = fit::detected_walls(objects, shift, 0.2, spacing).into_iter().filter(|m| self.mid_inside(m) && !self.members.iter().any(|e| fit::same_wall(m, e))).collect();

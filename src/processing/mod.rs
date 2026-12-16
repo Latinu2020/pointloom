@@ -6,6 +6,7 @@ pub mod dxf;
 pub mod export;
 pub mod fit;
 mod formats;
+pub mod loa;
 pub mod ifc;
 pub mod mesh;
 pub mod place;

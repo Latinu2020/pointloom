@@ -169,6 +169,9 @@ pub fn refit_pipe(cloud: &Cloud, m: &mut Member, tol: f64, keep: &(dyn Fn(&[f32;
     }
     let (rms, covered) = if better { *m = new; after } else { before };
     (m.rms, m.covered) = (rms, covered);
+    if super::loa::fine_pipe(cloud, m, keep) {
+        (m.rms, m.covered) = pipe_quality(cloud, m, tol, keep);
+    }
 }
 
 /// Puts a detected pipe that runs nearly along or across the building's axes exactly onto them, when its points
@@ -179,7 +182,9 @@ pub fn align_pipe(cloud: &Cloud, m: &mut Member, axis: f64, tol: f64, keep: &(dy
         return;
     }
     let (rms, covered) = pipe_quality(cloud, &new, tol, keep);
-    if rms < m.rms + 0.002 && covered >= m.covered - 0.05 {
+    // aligning is for a model that reads well; it may not cost more than half a millimetre on the points
+    let (old, moved) = super::loa::compare(cloud, m, &new, keep);
+    if moved < old + 0.0005 && covered >= m.covered - 0.05 {
         (new.rms, new.covered) = (rms, covered);
         if std::env::var_os("POINTLOOM_REFIT_LOG").is_some() {
             eprintln!("aligned {} {:.1} m: rms {:.1} -> {:.1} mm", m.item.name, m.length, m.rms * 1000.0, rms * 1000.0);

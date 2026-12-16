@@ -448,7 +448,7 @@ fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
 }
 
-fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+pub fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let l2 = dist2(a, b);
     let t = if l2 == 0.0 { 0.0 } else { (((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / l2).clamp(0.0, 1.0) };
     dist2(p, [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]).sqrt()
@@ -722,7 +722,7 @@ pub fn slab_over(m: &Member, p: P3, dz: f64) -> bool {
 }
 
 /// Even-odd point in polygon.
-fn inside_ring(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
+pub fn inside_ring(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
     let mut inside = false;
     for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
         if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {

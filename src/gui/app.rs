@@ -103,6 +103,8 @@ pub struct App {
     export_kinds: [bool; Kind::ALL.len()],
     /// the preview shows the detected objects
     want_found: bool,
+    /// the scan is shown coloured by its deviation from the elements
+    map: bool,
     shown_found: bool,
     /// the box the view is framed on
     core: [[f32; 3]; 2],
@@ -171,6 +173,7 @@ impl App {
             detection: None,
             export_kinds: [true; Kind::ALL.len()],
             want_found: false,
+            map: false,
             shown_found: false,
             core: [[-5.0; 3], [5.0; 3]],
             renderer: Default::default(),
@@ -235,7 +238,7 @@ impl App {
                 self.scene.cut = [f32::MIN, f32::MAX];
                 self.scene.color = if c.has_rgb { Color::Rgb } else { Color::Height };
                 (self.scene.points, self.mesh, self.detection) = (true, None, None);
-                (self.want_found, self.shown_found) = (false, false);
+                (self.want_found, self.shown_found, self.map) = (false, false, false);
                 self.renderer.lock().unwrap().set_cloud(c.clone());
                 self.model.clear();
                 self.model.origin = c.origin;
@@ -506,6 +509,13 @@ impl App {
                     let roles: Vec<String> = self.model.members.iter().map(|m| format!("{:?} {} {:.2}", m.role, m.item.name, m.length)).collect();
                     let _ = std::fs::write(out, format!("{n} new, {} fittings\n{}\n", self.model.fittings.len(), roles.join("\n")));
                 }
+                // tests: POINTLOOM_REPORT=<csv> writes the deviation report, POINTLOOM_MAP shows the map
+                if let (Ok(out), Some(text)) = (std::env::var("POINTLOOM_REPORT"), self.loa_report()) {
+                    let _ = std::fs::write(out, text);
+                }
+                if std::env::var_os("POINTLOOM_MAP").is_some() {
+                    self.show_map(true);
+                }
                 self.message = tr!(format!("Gata: {n} elemente noi (țevi, oțel, pereți, plăci).{note} Verifică-le și corectează."), format!("Done: {n} new elements (pipes, steel, walls, slabs).{note} Check them and correct.")).into();
             }
             return;
@@ -712,6 +722,7 @@ impl App {
             return;
         }
         let (Some(c), Some(d)) = (&self.cloud, &self.detection) else { return };
+        self.map = false;
         let mut r = self.renderer.lock().unwrap();
         if self.want_found {
             r.set_cloud(d.cloud.clone());
@@ -721,6 +732,30 @@ impl App {
             self.scene.color = if c.colourful { Color::Rgb } else { Color::Height };
         }
         self.shown_found = self.want_found;
+    }
+
+    fn show_map(&mut self, on: bool) {
+        let Some(c) = self.cloud.clone() else { return };
+        let shown = if on { Arc::new(crate::processing::loa::map(&c, &self.model.members)) } else { c.clone() };
+        self.renderer.lock().unwrap().set_cloud(shown);
+        (self.map, self.want_found, self.shown_found) = (on, false, false);
+        (self.scene.color, self.scene.points) = (if on || c.colourful { Color::Rgb } else { Color::Height }, true);
+    }
+
+    fn loa_report(&self) -> Option<String> {
+        let c = self.cloud.as_ref()?;
+        Some(crate::processing::loa::csv(c, &self.model.members, &self.model.batch().keep(), crate::i18n::english()))
+    }
+
+    fn save_report(&mut self) {
+        let name = self.files.first().and_then(|f| f.file_stem()).map_or("raport".into(), |s| s.to_string_lossy().into_owned());
+        if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(format!("{name}-LOA.csv")).save_file() {
+            let Some(text) = self.loa_report() else { return };
+            self.message = match std::fs::write(&p, text) {
+                Ok(()) => tr!(format!("Raport salvat: {}", p.display()), format!("Report saved: {}", p.display())),
+                Err(e) => e.to_string(),
+            };
+        }
     }
 
     fn save(&mut self, ext: &'static str) {
@@ -1121,7 +1156,8 @@ impl App {
                 }
             }
             // the modelled elements show in the Modelling tab only; the scan alone is what opens
-            let solids = if self.modelling { self.model.solids() } else { Vec::new() };
+            // under the deviation map the elements would hide the very points it colours
+            let solids = if self.modelling && !self.map { self.model.solids() } else { Vec::new() };
             if solids != self.solids {
                 self.renderer.lock().unwrap().set_solids(solids.clone());
                 self.solids = solids;
