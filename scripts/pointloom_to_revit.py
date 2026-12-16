@@ -80,7 +80,7 @@ def parse(text):
                 out["walls"].append({"name": r[2], "thick": float(r[3]), "height": float(r[4]),
                                      "a": [float(v) for v in r[5:8]], "b": [float(v) for v in r[8:11]]})
             elif k == "slab":
-                out["slabs"].append({"name": r[2], "thick": float(r[3]),
+                out["slabs"].append({"id": int(r[1]), "name": r[2], "thick": float(r[3]),
                                      "corners": [[float(v) for v in r[4 + 3 * j:7 + 3 * j]] for j in range(4)]})
             elif k == "loop":
                 # a ring of the outline of the slab before it (the first is the outside, the others holes): x y z of each corner, in metres
@@ -192,12 +192,26 @@ def single_layer_type(types, name, thick_mm):
         if t.Name == full:
             return t, None
     t = base.Duplicate(full)
+    types.append(t)   # the next element of this thickness finds it instead of making it again
     cs = t.GetCompoundStructure()
     if cs is not None and cs.LayerCount == 1:
         cs.SetLayerWidth(0, thick_mm / 304.8)
         t.SetCompoundStructure(cs)
         return t, None
     return t, "type '%s' has several layers: thickness not set to %.0f mm" % (base.Name, thick_mm)
+
+
+def curve_loops(rings, shift, z):
+    """Closed horizontal loops at height z, one per ring of [x, y, z] points (the outside first, then holes)."""
+    loops = List[CurveLoop]()
+    for ring in rings:
+        pts = [pt(c, shift) for c in ring]
+        loop = CurveLoop()
+        for j in range(len(pts)):
+            p0, p1 = pts[j], pts[(j + 1) % len(pts)]
+            loop.Append(Line.CreateBound(XYZ(p0.X, p0.Y, z), XYZ(p1.X, p1.Y, z)))
+        loops.Add(loop)
+    return loops
 
 
 def section_angle(a, b, xdir, vertical):
@@ -349,23 +363,29 @@ try:
                 if note:
                     report.append("slab: " + note)
                 rings = sl.get("loops", [sl["corners"]])   # the outside first, then holes
-                loops = List[CurveLoop]()
                 z = pt(rings[0][0], shift).Z
-                for ring in rings:
-                    pts = [pt(c, shift) for c in ring]
-                    loop = CurveLoop()
-                    for j in range(len(pts)):
-                        p0, p1 = pts[j], pts[(j + 1) % len(pts)]
-                        loop.Append(Line.CreateBound(XYZ(p0.X, p0.Y, z), XYZ(p1.X, p1.Y, z)))
-                    loops.Add(loop)
-                floor = Floor.Create(doc, loops, ft.Id, level.Id)
+                # an outline Revit refuses (it crosses itself, a hole touches the edge) falls back to
+                # the outside alone, then to the rectangle around the slab
+                floor, last = None, None
+                for k, tried in enumerate([rings, rings[:1], [sl["corners"]]]):
+                    if k > 0 and tried == rings:
+                        continue
+                    try:
+                        floor = Floor.Create(doc, curve_loops(tried, shift, z), ft.Id, level.Id)
+                        if k > 0:
+                            report.append("slab %d: outline kept simpler (%s)" % (sl["id"], "no openings" if k == 1 else "rectangle"))
+                        break
+                    except Exception as e:
+                        last = e
+                if floor is None:
+                    raise last
                 # Floor.Create puts the top on the level: lift it to the scanned height
                 lift = floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)
                 if lift is not None and not lift.IsReadOnly:
                     lift.Set(z - level.Elevation)
                 ns += 1
             except Exception as e:
-                report.append("slab not created: %s" % e)
+                report.append("slab not created: %s" % str(e).splitlines()[0])
         report.append("slabs created: %d of %d" % (ns, len(model["slabs"])))
         TransactionManager.Instance.TransactionTaskDone()
 except Exception as e:

@@ -4,7 +4,8 @@
 import io
 import os
 from Autodesk.Revit import DB
-from Autodesk.Revit.UI import TaskDialog, TaskDialogCommandLinkId, TaskDialogCommonButtons, TaskDialogResult
+from Autodesk.Revit.UI import (FileOpenDialog, ItemSelectionDialogResult, TaskDialog, TaskDialogCommandLinkId,
+                               TaskDialogCommonButtons, TaskDialogResult)
 from System.Collections.Generic import List
 import pointloom_link as link
 
@@ -42,11 +43,27 @@ def ask(title, text, choices):
     return answers.index(r) if r in answers else None
 
 
+def pick_file():
+    """A .revit.txt chosen in Revit's own file dialog, or None."""
+    dialog = FileOpenDialog("Pointloom export (*.revit.txt)|*.revit.txt")
+    dialog.Title = "Pick the file saved with Export > Revit"
+    if dialog.Show() != ItemSelectionDialogResult.Confirmed:
+        return None
+    return DB.ModelPathUtils.ConvertModelPathToUserVisiblePath(dialog.GetSelectedModelPath())
+
+
 def main():
     data = link.exchange_file(doc)
+    if not os.path.isfile(data):
+        k = ask("Nothing was sent from Pointloom to this project yet.",
+                "Press Pointloom, open the scan and model the elements: Pointloom sends them by itself. Or pick a file saved with Export > Revit.",
+                ["Pick a .revit.txt file"])
+        data = pick_file() if k == 0 else None
+        if data is None:
+            return
     script = os.path.join(os.path.dirname(data), "pointloom_to_revit.py")
-    if not os.path.isfile(data) or not os.path.isfile(script):
-        TaskDialog.Show("Pointloom", "Nothing to import yet.\n\nPress Pointloom, open the scan, model the elements and press Send to Revit in Pointloom. Then press Import again.")
+    if not os.path.isfile(script):
+        TaskDialog.Show("Pointloom", "pointloom_to_revit.py is missing beside %s. Export from Pointloom again." % data)
         return
     saved = set()
     if os.path.isfile(link.ids_file(data)):
@@ -98,7 +115,8 @@ def main():
     keep = [] if replace else [v for v, _ in elements() if v in saved]
     with open(link.ids_file(data), "w") as f:
         f.write("\n".join(str(v) for v in keep + [link.id_value(i) for i in new]))
-    os.replace(data, data[: -len(".txt")] + ".imported.txt")
+    if data == link.exchange_file(doc):
+        os.replace(data, data[: -len(".txt")] + ".imported.txt")
     if new:
         uidoc.Selection.SetElementIds(net_list(DB.ElementId, new))
         uidoc.ShowElements(net_list(DB.ElementId, new))

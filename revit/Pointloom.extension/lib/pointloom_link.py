@@ -21,7 +21,8 @@ def exchange_file(doc):
 
 def ids_file(data):
     """Where the ids of the elements made by the last import are kept."""
-    return data[: -len(".revit.txt")] + ".imported-ids.txt"
+    stem = data[: -len(".revit.txt")] if data.lower().endswith(".revit.txt") else os.path.splitext(data)[0]
+    return stem + ".imported-ids.txt"
 
 
 def candidates():

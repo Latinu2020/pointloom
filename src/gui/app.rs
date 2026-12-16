@@ -49,6 +49,8 @@ pub struct App {
     files: Vec<PathBuf>,
     /// started by the Pointloom button in Revit: "Send to Revit" writes this file, its Import button reads it
     revit_link: Option<PathBuf>,
+    /// the work last written to `revit_link`, so it is written again only when it changed
+    revit_sent: String,
     cloud: Option<Arc<Cloud>>,
     mesh: Option<Arc<Mesh>>,
     /// cell (m) and time (s) of the last reconstruction
@@ -111,6 +113,7 @@ impl App {
         let mut app = App {
             files: Vec::new(),
             revit_link,
+            revit_sent: String::new(),
             cloud: None,
             mesh: None,
             info: (0.0, 0.0),
@@ -273,6 +276,10 @@ impl App {
                 }
                 self.cloud = Some(c);
                 self.scene.cam.fit(self.core[0], self.core[1]);
+                if self.shot.is_some() && std::env::var_os("POINTLOOM_RESTORE").is_some() {
+                    // tests: take back the last session, as the button does
+                    self.restore();
+                }
                 if let (true, Ok(name)) = (self.shot.is_some(), std::env::var("POINTLOOM_EXTRACT")) {
                     // tests: choose a family by name and extract it from the whole scan
                     if let Some(f) = crate::processing::catalog::Family::all().into_iter().find(|f| f.name() == name) {
@@ -583,6 +590,13 @@ impl App {
             return;
         }
         let text = self.project(c.origin);
+        // opened from Revit: the elements go there on every change, Import in Revit takes the latest
+        if let Some(link) = self.revit_link.clone().filter(|_| !self.model.members.is_empty() && text != self.revit_sent) {
+            match self.revit_files(&link) {
+                Ok(_) => self.revit_sent = text.clone(),
+                Err(e) => self.message = tr!(format!("Nu s-a putut trimite în Revit: {e}"), format!("Could not send to Revit: {e}")),
+            }
+        }
         if text == self.autosaved.1 {
             return;
         }
@@ -627,6 +641,9 @@ impl App {
     fn revit_files(&self, path: &Path) -> Result<String, String> {
         let c = self.cloud.as_ref().ok_or("no scan")?;
         let (text, notes) = crate::processing::revit::write(&self.model.members, &self.model.fittings, c.origin);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
         std::fs::write(path, text).map_err(|e| e.to_string())?;
         let script = path.with_file_name("pointloom_to_revit.py");
         std::fs::write(&script, include_str!("../../scripts/pointloom_to_revit.py")).map_err(|e| e.to_string())?;
@@ -739,7 +756,7 @@ impl App {
                 if let Some(link) = self.revit_link.clone() {
                     let ready = !self.model.members.is_empty() && self.job.is_none();
                     let b = egui::Button::new(RichText::new(tr!(format!("{}  Trimite în Revit", icon::PAPER_PLANE_TILT), format!("{}  Send to Revit", icon::PAPER_PLANE_TILT))).color(if ready { p.on_accent } else { p.dim })).fill(if ready { p.accent } else { p.field });
-                    let tip = tr!("Pregătește elementele modelate pentru Revit. Apoi, în Revit: Pointloom › Importă.", "Gets the modelled elements ready for Revit. Then, in Revit: Pointloom › Import.");
+                    let tip = tr!("Legat de Revit: elementele modelate se trimit singure la fiecare schimbare. În Revit apasă Pointloom › Import.", "Linked to Revit: the modelled elements are sent on every change. In Revit press Pointloom › Import.");
                     if ui.add_enabled(ready, b).on_hover_text(tip).on_disabled_hover_text(tr!("Modelează întâi elemente (fila Modelare).", "Model some elements first (Modelling tab).")).clicked() {
                         self.message = match self.revit_files(&link) {
                             Ok(_) => tr!(format!("Trimis în Revit: {} elemente. În Revit apasă Pointloom › Importă.", self.model.members.len()), format!("Sent to Revit: {} elements. In Revit press Pointloom › Import.", self.model.members.len())),
