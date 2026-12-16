@@ -486,11 +486,13 @@ impl Modeller {
     }
 
     /// Adds an elbow or a tee wherever pipes meet (in the section box, when it is on).
-    pub fn auto_join(&mut self) {
+    pub fn auto_join(&mut self, cloud: Option<&Cloud>) {
         let mut members = self.members.clone();
-        let made = fit::auto_connect(&mut members, &self.fittings, &|m| self.mid_inside(m));
+        let inside = self.batch().keep();
+        // a fitting that would pull a pipe off its points is not made
+        let made = fit::auto_connect_if(&mut members, &self.fittings, &|m| self.mid_inside(m), &|before, after| cloud.map_or(true, |c| crate::processing::loa::keeps_fit(c, before, after, &inside)));
         if made.is_empty() {
-            self.said = tr!("Nu găsesc țevi care să se întâlnească și să aibă nevoie de racord.", "No pipes meeting that need a fitting.").into();
+            self.said = format!("{}", tr!("Nu găsesc țevi care să se întâlnească și să aibă nevoie de racord.", "No pipes meeting that need a fitting."));
             return;
         }
         let elbows = made.iter().filter(|f| matches!(f, Fitting::Elbow { .. })).count();

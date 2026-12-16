@@ -349,7 +349,7 @@ impl App {
                         self.chain_next();
                     }
                     if self.shot.is_some() && std::env::var_os("POINTLOOM_ADOPT").is_some() {
-                        self.model.auto_join();
+                        self.model.auto_join(self.cloud.clone().as_deref());
                         if let Ok(path) = std::env::var("POINTLOOM_REVIT") {
                             self.message = format!("{:?}", self.revit_files(Path::new(&path)));
                         }
@@ -500,7 +500,7 @@ impl App {
                 if let Some(cloud) = self.cloud.clone() {
                     self.model.align(&cloud);
                 }
-                self.model.auto_join();
+                self.model.auto_join(self.cloud.clone().as_deref());
                 // a last look: nothing twice
                 let twice = self.model.clean();
                 let n = self.model.members.len().saturating_sub(from);
@@ -929,7 +929,7 @@ impl App {
                         }
                     }
                     if ui.add_enabled_ui(self.model.pipes() >= 2, |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new(tr!(format!("{}  Racordează automat", icon::PLUGS_CONNECTED), format!("{}  Join automatically", icon::PLUGS_CONNECTED))))).inner.clicked() {
-                        self.model.auto_join();
+                        self.model.auto_join(self.cloud.clone().as_deref());
                     }
                     return;
                 }

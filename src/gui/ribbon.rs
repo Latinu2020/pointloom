@@ -218,7 +218,7 @@ impl App {
         let (one, two, undo) = self.model.picked();
         group(ui, p, tr!("Racorduri", "Fittings"), |ui| {
             if big(ui, p, icon::PLUGS_CONNECTED, tr!("Automat", "Automatic"), tr!("Coturi și teuri unde se întâlnesc țevile", "Elbows and tees where pipes meet"), idle && self.model.pipes() >= 2, false) {
-                self.model.auto_join();
+                self.model.auto_join(self.cloud.clone().as_deref());
             }
             if big(ui, p, icon::PLUGS, tr!("Selecția", "Selection"), tr!("Selectează o țeavă, apoi Ctrl+clic pe a doua", "Select one pipe, then Ctrl+click the second"), idle && two, false) {
                 self.model.join();

@@ -498,6 +498,11 @@ impl Fitting {
 /// Joins two pipes: an elbow when they meet end to end, a tee when one runs into the middle of the other. The pipes
 /// are cut back or stretched to the ends of the fitting. Elbows are long radius (1.5 diameters).
 pub fn connect(a: &mut Member, b: &mut Member) -> Result<Fitting, &'static str> {
+    connect_as(a, b, true)
+}
+
+/// `connect`; `square` makes an elbow near a standard bend exactly that.
+fn connect_as(a: &mut Member, b: &mut Member, square: bool) -> Result<Fitting, &'static str> {
     if a.role != Role::Pipe || b.role != Role::Pipe {
         return Err(tr!("Racordurile se fac doar între țevi.", "Fittings join pipes only."));
     }
@@ -516,7 +521,7 @@ pub fn connect(a: &mut Member, b: &mut Member) -> Result<Fitting, &'static str> 
     }
     let inner = |t: f64, m: &Member, d: f64| t > d && t < m.length - d;
     match (inner(ta, a, da), inner(tb, b, db)) {
-        (false, false) => elbow(a, b, mul(add(pa, pb), 0.5)),
+        (false, false) => elbow(a, b, mul(add(pa, pb), 0.5), square),
         (true, false) => tee(a, b, pa),
         (false, true) => tee(b, a, pb),
         (true, true) => Err(tr!("Țevile se încrucișează la mijloc: nu e nici cot, nici teu.", "The pipes cross in their middles: neither an elbow nor a tee.")),
@@ -548,9 +553,44 @@ fn aim(m: &mut Member, p: P3) {
     m.start = add(m.start, sub(p, foot));
 }
 
-fn elbow(a: &mut Member, b: &mut Member, p: P3) -> Result<Fitting, &'static str> {
+/// Bends a designer draws: an elbow within 3 degrees of one of them is made exactly that.
+const BENDS: [f64; 6] = [15.0, 22.5, 30.0, 45.0, 60.0, 90.0];
+
+fn bend_of(a: &Member, b: &Member, p: P3) -> f64 {
+    let (u, w) = (leaving(a, p).0, leaving(b, p).0);
+    std::f64::consts::PI - dot(u, w).clamp(-1.0, 1.0).acos()
+}
+
+/// Turns the shorter pipe about the corner `p`, round the elbow's normal, so the bend is a standard one.
+fn square_bend(a: &mut Member, b: &mut Member, p: P3) {
+    let bend = bend_of(a, b, p).to_degrees();
+    let Some(&want) = BENDS.iter().find(|s| (*s - bend).abs() < 3.0 && (*s - bend).abs() > 1e-6) else { return };
+    let n = unit(cross(leaving(a, p).0, leaving(b, p).0));
+    if !n.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    let spin = |m: &Member, t: f64| {
+        let mut m = m.clone();
+        m.start = add(p, turn(sub(m.start, p), n, t));
+        (m.axis, m.xdir) = (turn(m.axis, n, t), turn(m.xdir, n, t));
+        m
+    };
+    let delta = (want - bend).to_radians();
+    if a.length < b.length {
+        let (one, two) = (spin(a, delta), spin(a, -delta));
+        *a = if (bend_of(&one, b, p).to_degrees() - want).abs() <= (bend_of(&two, b, p).to_degrees() - want).abs() { one } else { two };
+    } else {
+        let (one, two) = (spin(b, delta), spin(b, -delta));
+        *b = if (bend_of(a, &one, p).to_degrees() - want).abs() <= (bend_of(a, &two, p).to_degrees() - want).abs() { one } else { two };
+    }
+}
+
+fn elbow(a: &mut Member, b: &mut Member, p: P3, square: bool) -> Result<Fitting, &'static str> {
     aim(a, p);
     aim(b, p);
+    if square {
+        square_bend(a, b, p);
+    }
     let ((u, sa), (w, sb)) = (leaving(a, p), leaving(b, p));
     let bend = std::f64::consts::PI - dot(u, w).clamp(-1.0, 1.0).acos();
     if bend < 1f64.to_radians() {
@@ -928,7 +968,13 @@ fn past_end(m: &Member, t: f64) -> (f64, bool) {
 /// Joins the pipes that meet by themselves: an elbow where two pipes of one size come to a corner, a tee where a pipe
 /// ends on the side of a larger or equal one. Pipe ends that already have a fitting are left alone, so running it
 /// twice adds nothing. Only pipes `use_it` accepts are looked at. Returns the fittings made.
+#[cfg(test)]
 pub fn auto_connect(members: &mut [Member], fittings: &[Fitting], use_it: &dyn Fn(&Member) -> bool) -> Vec<Fitting> {
+    auto_connect_if(members, fittings, use_it, &|_, _| true)
+}
+
+/// `auto_connect` that leaves out a fitting when `ok` refuses what it does to one of its pipes (before, after).
+pub fn auto_connect_if(members: &mut [Member], fittings: &[Fitting], use_it: &dyn Fn(&Member) -> bool, ok: &dyn Fn(&Member, &Member) -> bool) -> Vec<Fitting> {
     let taken: Vec<P3> = fittings.iter().flat_map(ports).collect();
     // an end is busy when a fitting already covers it; ends made busy here are remembered by pipe and end
     let busy = |m: &Member, start: bool| {
@@ -981,8 +1027,13 @@ pub fn auto_connect(members: &mut [Member], fittings: &[Fitting], use_it: &dyn F
         if gap / 2.0 > 0.01 && (used.contains(&(i, !sa)) || used.contains(&(j, !sb)) || busy(&members[i], !sa) || busy(&members[j], !sb)) {
             continue;
         }
-        let (mut a, mut b) = (members[i].clone(), members[j].clone());
-        if let Ok(f) = connect(&mut a, &mut b) {
+        // a standard bend first; when that turns a pipe off its points, the bend the scan shows
+        let tried = [true, false].into_iter().find_map(|square| {
+            let (mut a, mut b) = (members[i].clone(), members[j].clone());
+            let f = connect_as(&mut a, &mut b, square).ok()?;
+            (ok(&members[i], &a) && ok(&members[j], &b)).then_some((a, b, f))
+        });
+        if let Some((a, b, f)) = tried {
             (members[i], members[j]) = (a, b);
             used.extend([(i, sa), (j, sb)]);
             made.push(f);
@@ -999,7 +1050,7 @@ pub fn auto_connect(members: &mut [Member], fittings: &[Fitting], use_it: &dyn F
         let (mut a, mut b) = (members[run].clone(), members[br].clone());
         if let Ok(f) = connect(&mut a, &mut b) {
             // connect decides which of the two is the run; only accept the one we meant
-            if matches!(&f, Fitting::Tee { run: r, .. } if r.name == members[run].item.name) {
+            if matches!(&f, Fitting::Tee { run: r, .. } if r.name == members[run].item.name) && ok(&members[br], &b) {
                 (members[run], members[br]) = (a, b);
                 used.push((br, sb));
                 made.push(f);
@@ -1479,6 +1530,19 @@ mod tests {
         assert!(f.len() == 1 && matches!(f[0], Fitting::Elbow { .. }), "{f:?}");
         // a second run adds nothing: the ends now sit on the fitting
         assert!(auto_connect(&mut l, &f, &|_| true).is_empty());
+        // an 88 degree corner becomes a 90 degree elbow, the shorter pipe turning about the corner
+        let item = Family::Pipe.items().into_iter().find(|i| i.name == "DN200").unwrap();
+        let tilt = 2f64.to_radians();
+        let (mut x, mut y) = (
+            Member { role: Role::Pipe, item: item.clone(), start: [-5.0, 0.0, 0.0], axis: [1.0, 0.0, 0.0], xdir: [0.0, 0.0, 1.0], length: 5.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None },
+            Member { role: Role::Pipe, item, start: [0.0, 0.0, 0.0], axis: [tilt.sin(), tilt.cos(), 0.0], xdir: [0.0, 0.0, 1.0], length: 3.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None },
+        );
+        let Ok(Fitting::Elbow { angle, .. }) = connect(&mut x, &mut y) else { panic!() };
+        assert!((angle.to_degrees() - 90.0).abs() < 1e-6 && x.axis == [1.0, 0.0, 0.0], "{} {:?}", angle.to_degrees(), x.axis);
+        // a fitting that is refused is not made, and the pipes stay as they were
+        let mut keep = l.clone();
+        assert!(auto_connect_if(&mut keep, &[], &|_| true, &|_, _| false).is_empty());
+        assert_eq!(format!("{keep:?}"), format!("{l:?}"));
         // a T: the branch stops 4 cm short of the run
         let mut t = vec![run([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0), run([0.0, 3.0, 0.0], [0.0, -1.0, 0.0], 2.96)];
         let f = auto_connect(&mut t, &[], &|_| true);

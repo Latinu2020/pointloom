@@ -79,6 +79,22 @@ pub fn compare(cloud: &Cloud, old: &Member, new: &Member, keep: &(dyn Fn(&[f32; 
     (capped_rms(old, &pts), capped_rms(new, &pts))
 }
 
+/// Whether `after`, moved and trimmed by a fitting, still lies on the points as well as `before` did along the same
+/// stretch: within a millimetre.
+pub fn keeps_fit(cloud: &Cloud, before: &Member, after: &Member, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> bool {
+    let axis = Vector3::from(before.axis);
+    let from = (Vector3::from(after.start) - Vector3::from(before.start)).dot(&axis);
+    let to = from + after.length * Vector3::from(after.axis).dot(&axis);
+    let (lo, hi) = (from.min(to).max(0.0), from.max(to).min(before.length));
+    if hi - lo < 0.1 {
+        return true;
+    }
+    let mut stretch = before.clone();
+    (stretch.start, stretch.length) = ([0, 1, 2].map(|k| before.start[k] + before.axis[k] * lo), hi - lo);
+    let (old, new) = compare(cloud, &stretch, after, keep);
+    new < old + 0.001
+}
+
 /// Fits a pipe's axis and, when enough of its round is seen, its diameter to all the points near it by least squares,
 /// giving less weight to the ones far off (flanges, supports, a wall beside it). True when `m` became better.
 pub fn fine_pipe(cloud: &Cloud, m: &mut Member, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) -> bool {
@@ -296,6 +312,11 @@ mod tests {
         let d = deviation(&cloud, &m, &|_| true);
         // the plate is 5% of the points and sits at 30 mm, so the 95th percentile is the pipe's own noise or a little over
         assert!(d.within5 > 0.9 && d.p95 < 0.031, "{d:?}");
+        // a fitting may shorten the pipe, but not push it 10 mm off its points
+        let (mut cut, mut pushed) = (m.clone(), m.clone());
+        cut.length = 2.0;
+        pushed.start[1] += 0.01;
+        assert!(keeps_fit(&cloud, &m, &cut, &|_| true) && !keeps_fit(&cloud, &m, &pushed, &|_| true));
         assert_eq!(map(&cloud, &[m]).points.len(), cloud.points.len());
     }
 
