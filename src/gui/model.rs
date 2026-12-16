@@ -57,6 +57,8 @@ pub struct Modeller {
     editing: bool,
     /// review: the least share of the outline the scan must show (percent) for a steel or wall element to stay
     review: f32,
+    /// elements drawn green, amber or red by how much they need a look
+    by_quality: bool,
 }
 
 /// The settings of a batch run, copied so that it can go on another thread.
@@ -95,7 +97,7 @@ impl Default for Modeller {
     fn default() -> Self {
         // the catalogue files imported before
         catalog::load_saved();
-        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, group: Vec::new(), focus: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None, origin: [0.0; 3], split_t: 0.0, editing: false, review: 40.0 }
+        Modeller { family: Family::Pipe, size: None, dir: Dir::Auto, tol_mm: 10.0, gap_m: 0.5, members: Vec::new(), selected: None, group: Vec::new(), focus: None, said: String::new(), inset: None, grab: None, undo: Vec::new(), arrows: Vec::new(), bounds: None, fittings: Vec::new(), second: None, origin: [0.0; 3], split_t: 0.0, editing: false, review: 40.0, by_quality: false }
     }
 }
 
@@ -255,6 +257,16 @@ impl Modeller {
         self.said = tr!(format!("{} țevi: {}. Ctrl+Z anulează.", all.len(), item.name), format!("{} pipes: {}. Ctrl+Z undoes.", all.len(), item.name));
     }
 
+    /// Picks the next element after the picked one that needs a look (see `fit::grade`), going round.
+    fn next_to_check(&mut self) {
+        let n = self.members.len();
+        let from = self.selected.map_or(0, |i| i + 1);
+        match (from..from + n).map(|i| i % n.max(1)).find(|&i| fit::grade(&self.members[i]) > 0) {
+            Some(i) => self.pick_element(i),
+            None => self.said = tr!("Nimic de verificat: toate stau bine pe puncte.", "Nothing to check: all lie well on the points.").into(),
+        }
+    }
+
     /// Steps the pick to the next or previous element (the arrow keys) and looks at it.
     fn step_through(&mut self, forward: bool) {
         let n = self.members.len();
@@ -362,7 +374,8 @@ impl Modeller {
     /// Adds elements made in a batch, leaving out those already modelled; one undo step.
     pub fn adopt_members(&mut self, new: Vec<Member>) {
         let mut fresh: Vec<Member> = Vec::new();
-        for m in new {
+        for mut m in new {
+            fit::straighten(&mut m, 0.01);
             if !self.members.iter().chain(&fresh).any(|e| fit::duplicate(&m, e)) {
                 fresh.push(m);
             }
@@ -396,6 +409,7 @@ impl Modeller {
             } else {
                 // the detection is rough: fit it again on the points, and measure how well the scan shows it
                 crate::processing::place::refit_pipe(cloud, &mut m, self.tol_mm as f64 / 1000.0, &inside);
+                fit::straighten(&mut m, 0.01);
                 new.push(m);
             }
         }
@@ -647,6 +661,8 @@ impl Modeller {
                 SECOND
             } else if i >= self.members.len() {
                 FITTING
+            } else if self.by_quality {
+                [[84, 170, 92], [235, 170, 40], [222, 82, 72]][fit::grade(m) as usize]
             } else {
                 match m.role {
                     Role::Pipe => PIPE,
@@ -901,6 +917,12 @@ impl Modeller {
             ui.label(RichText::new(tr!("Nimic modelat încă.", "Nothing modelled yet.")).size(12.0).color(p.dim));
             return;
         }
+        let count = |g: u8| self.members.iter().filter(|m| fit::grade(m) == g).count();
+        let (check, poor) = (count(1), count(2));
+        ui.checkbox(&mut self.by_quality, tr!("Culori după calitate", "Colour by quality")).on_hover_text(tr!("Verde: stă bine pe puncte. Galben: de verificat. Roșu: slab susținut de scanare.", "Green: lies well on the points. Amber: check it. Red: the scan hardly supports it."));
+        if check + poor > 0 && ui.button(tr!(format!("{}  De verificat: {}", icon::CROSSHAIR, check + poor), format!("{}  Next to check: {}", icon::CROSSHAIR, check + poor))).clicked() {
+            self.next_to_check();
+        }
         let mut drop = None;
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("members").max_height(220.0).show(ui, |ui| {
@@ -921,8 +943,8 @@ impl Modeller {
                 ui.painter().text(rect.left_top() + vec2(22.0, 3.0), Align2::LEFT_TOP, &m.item.name, bold(13.0), ink);
                 ui.painter().text(rect.left_bottom() + vec2(22.0, -3.0), Align2::LEFT_BOTTOM, {
                     // a pipe's diameter is measured on the scan, so it can differ from its DN name
-                    let dia = if m.role == Role::Pipe { format!("Ø{:.0}  ·  ", m.item.sec.diag() * 1000.0) } else { String::new() };
-                    format!("{dia}{:.2} m  ·  ±{:.1} mm  ·  {:.0} %", m.length, m.rms * 1000.0, m.covered * 100.0)
+                    let dia = if m.role == Role::Pipe { format!("Ø{:.0} · ", m.item.sec.diag() * 1000.0) } else { String::new() };
+                    format!("{dia}{:.1} m · ±{:.0} mm · {:.0}%", m.length, m.rms * 1000.0, m.covered * 100.0)
                 }, FontId::proportional(11.5), if on { p.on_accent } else if m.role == Role::Pipe && m.covered < 0.25 { p.bad } else { p.dim });
                 let bin = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(24.0, 24.0));
                 let b = ui.interact(bin, ui.id().with(("drop", i)), Sense::click()).on_hover_text(tr!("Șterge", "Delete"));
@@ -941,16 +963,16 @@ impl Modeller {
             self.pick_element(i);
         }
         // review: what the scan shows least is where a batch is most likely wrong
-        let weak = self.members.iter().filter(|m| m.role != Role::Pipe && (m.covered * 100.0) < self.review as f64).count();
+        let weak = self.members.iter().filter(|m| !matches!(m.role, Role::Pipe | Role::Slab) && (m.covered * 100.0) < self.review as f64).count();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr!("Acoperire minimă", "Least coverage")).size(12.0).color(p.dim));
             ui.add(egui::Slider::new(&mut self.review, 0.0..=100.0).suffix(" %"));
         });
-        if ui.add_enabled(weak > 0, egui::Button::new(tr!(format!("Șterge cele {weak} sub prag"), format!("Delete the {weak} below it")))).on_hover_text(tr!("Șterge grinzile, stâlpii, pereții și plăcile pe care scanarea le arată pe mai puțin din contur decât pragul. Țevile rămân. Ctrl+Z anulează.", "Deletes the beams, columns, walls and slabs whose outline the scan shows less of than the threshold. Pipes stay. Ctrl+Z undoes it.")).clicked() {
+        if ui.add_enabled(weak > 0, egui::Button::new(tr!(format!("Șterge cele {weak} sub prag"), format!("Delete the {weak} below it")))).on_hover_text(tr!("Șterge grinzile, stâlpii și pereții pe care scanarea le arată pe mai puțin din contur decât pragul. Țevile rămân. Ctrl+Z anulează.", "Deletes the beams, columns and walls whose outline the scan shows less of than the threshold. Pipes stay. Ctrl+Z undoes it.")).clicked() {
             self.keep();
             let least = self.review as f64;
-            self.members.retain(|m| m.role == Role::Pipe || m.covered * 100.0 >= least);
+            self.members.retain(|m| matches!(m.role, Role::Pipe | Role::Slab) || m.covered * 100.0 >= least);
             (self.selected, self.second, self.inset) = (None, None, None);
             self.said = tr!(format!("{weak} elemente șterse. Ctrl+Z le aduce înapoi."), format!("{weak} elements deleted. Ctrl+Z brings them back.")).into();
         }

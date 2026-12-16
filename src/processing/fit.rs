@@ -704,6 +704,42 @@ pub fn ports(f: &Fitting) -> Vec<P3> {
     }
 }
 
+/// How much an element needs a look: 0 good, 1 check it, 2 poor. From how much of it the scan shows and how close
+/// the points lie (the limits grow with the size); a slab's `covered` is only how rectangular it is, so it is not used.
+pub fn grade(m: &Member) -> u8 {
+    let limit = (0.015 * m.item.sec.diag()).max(0.008);
+    let by_rms = if m.rms > 2.0 * limit { 2 } else if m.rms > limit { 1 } else { 0 };
+    let (poor, weak) = match m.role {
+        Role::Pipe => (0.25, 0.5),
+        Role::Beam | Role::Column => (0.35, 0.5),
+        Role::Wall | Role::Slab => (0.0, 0.0),
+    };
+    by_rms.max(if m.covered < poor { 2 } else if m.covered < weak { 1 } else { 0 })
+}
+
+/// Makes an element that is all but vertical or level exactly so, turning it about its middle, when neither end moves
+/// more than `max_shift`. A slab is flat already.
+pub fn straighten(m: &mut Member, max_shift: f64) {
+    if m.role == Role::Slab {
+        return;
+    }
+    let level = (m.axis[0] * m.axis[0] + m.axis[1] * m.axis[1]).sqrt();
+    let to = if level < 0.1 {
+        [0.0, 0.0, m.axis[2].signum()]
+    } else if m.axis[2].abs() < 0.1 {
+        [m.axis[0] / level, m.axis[1] / level, 0.0]
+    } else {
+        return;
+    };
+    let half = m.length / 2.0;
+    if half * dot(sub(to, m.axis), sub(to, m.axis)).sqrt() > max_shift {
+        return;
+    }
+    let mid = add(m.start, mul(m.axis, half));
+    (m.axis, m.start) = (to, sub(mid, mul(to, half)));
+    m.xdir = unit(sub(m.xdir, mul(to, dot(m.xdir, to))));
+}
+
 /// True when an end of `m` sits at `port` of a fitting.
 pub fn ends_at(m: &Member, port: P3) -> bool {
     let end = add(m.start, mul(m.axis, m.length));
@@ -1211,6 +1247,21 @@ mod tests {
         assert_eq!(rings.len(), 1);
         assert!(clean_rings(&rings));
         assert!(!clean_rings(&[vec![[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]]]));
+    }
+
+    #[test]
+    fn a_nearly_level_element_is_made_level_and_a_sloped_one_is_left() {
+        let item = Item { name: "x".into(), sec: Section::Circle { d: 0.2 } };
+        let mut m = Member { role: Role::Pipe, item, start: [0.0, 0.0, 1.0], axis: unit([1.0, 0.0, 0.002]), xdir: [0.0, 1.0, 0.0], length: 4.0, rms: 0.0, covered: 0.6, outline: Vec::new(), alt: None };
+        let mut sloped = m.clone();
+        straighten(&mut m, 0.01);
+        assert!(m.axis[2] == 0.0 && (m.start[2] - 1.004).abs() < 1e-6, "{:?} {:?}", m.axis, m.start);
+        sloped.axis = unit([1.0, 0.0, 0.05]);
+        straighten(&mut sloped, 0.01);
+        assert!(sloped.axis[2] > 0.04);
+        assert_eq!(grade(&m), 0);
+        m.covered = 0.1;
+        assert_eq!(grade(&m), 2);
     }
 
     #[test]

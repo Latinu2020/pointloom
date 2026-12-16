@@ -394,9 +394,42 @@ pub fn slabs(cloud: &Cloud, at: &[[f64; 3]], tol: f64, thick: f64, existing: &[M
         // a sliver left between floors already made is not a floor of its own
         let Some(m) = slab(cloud, p, tol, thick, &free).filter(|m| plan_cells(m).1.len() >= 100) else { continue };
         taken.push(plan_cells(&m));
+        let mut m = m;
+        measure_thickness(cloud, &mut m, keep);
         found.push(m);
     }
     found
+}
+
+/// Takes a slab's thickness from the scan when it shows the underside: the highest level 10 to 60 cm below the top
+/// with points over at least half of the slab, with an empty gap above it (noise of the top face has none). The assumed thickness stays otherwise.
+pub fn measure_thickness(cloud: &Cloud, m: &mut Member, keep: &(dyn Fn(&[f32; 3]) -> bool + Sync)) {
+    let Section::Rect { w, h } = m.item.sec else { return };
+    let top = m.start[2] + h / 2.0;
+    // the slab's cells, without the margin
+    let r = m.length + w;
+    let (lo, hi) = (cell_of([m.start[0] - r, m.start[1] - r]), cell_of([m.start[0] + r, m.start[1] + r]));
+    let cells: HashSet<(i64, i64)> = (lo.0..=hi.0).flat_map(|i| (lo.1..=hi.1).map(move |j| (i, j))).filter(|c| fit::slab_over(m, [(c.0 as f64 + 0.5) * 0.1, (c.1 as f64 + 0.5) * 0.1, top], 1.0)).collect();
+    let corner = |c: (i64, i64), z: f64| [(c.0 as f64 * 0.1) as f32, (c.1 as f64 * 0.1) as f32, z as f32];
+    // one set of cells per centimetre below the top
+    let mut levels: Vec<HashSet<(i64, i64)>> = vec![HashSet::new(); 61];
+    for p in cloud.near_box(corner(lo, top - 0.61), corner(hi, top - 0.04)).into_iter().flatten().filter(|p| keep(&p.pos)) {
+        let down = ((top - p.pos[2] as f64) * 100.0).round() as i64;
+        let c = cell_of([p.pos[0] as f64, p.pos[1] as f64]);
+        if (4..=60).contains(&down) && cells.contains(&c) {
+            levels[down as usize].insert(c);
+        }
+    }
+    // three centimetres together: a scanned face is not perfectly flat
+    let Some(down) = (10..60).find(|&d| {
+        let both: HashSet<&(i64, i64)> = levels[d - 1].iter().chain(&levels[d]).chain(&levels[d + 1]).collect();
+        2 * both.len() >= cells.len().max(1) && (5..d - 1).any(|g| 10 * levels[g].len() < cells.len())
+    }) else { return };
+    // the fullest of the next levels is the face itself
+    let down = (down..(down + 3).min(60)).max_by_key(|&d| levels[d].len()).unwrap_or(down);
+    let thick = down as f64 / 100.0;
+    m.item = Item { name: format!("{} {down} cm", tr!("Placă", "Slab")), sec: Section::Rect { w, h: thick } };
+    m.start[2] = top - thick / 2.0;
 }
 
 /// The 10 cm cell of a plan point (the grid `fit::slab` works on).
@@ -500,6 +533,17 @@ mod tests {
         assert!(m.start[1].abs() < 0.004 && m.start[2].abs() < 0.004, "{:?}", m.start);
         assert!(m.item.name == "DN200" && (m.item.sec.diag() - 2.0 * r).abs() < 0.002, "{} {}", m.item.name, m.item.sec.diag());
         assert!(m.rms < 0.004 && m.covered > 0.4 && m.covered < 0.65, "{} {}", m.rms, m.covered);
+    }
+
+    #[test]
+    fn a_slab_takes_the_thickness_the_scan_shows() {
+        // 4 x 3 m: top at 1.0 m, underside 0.27 m below
+        let points = (0..200).flat_map(|i| (0..150).flat_map(move |j| [1.0f32, 0.73].map(|z| crate::processing::cloud::Pt { pos: [i as f32 * 0.02, j as f32 * 0.02, z], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] }))).collect();
+        let cloud = Cloud::from_points(points);
+        let made = slabs(&cloud, &[[1.0, 1.0, 1.0]], 0.01, 0.2, &[], &|_| true, &AtomicBool::new(false));
+        assert_eq!(made.len(), 1);
+        let Section::Rect { h, .. } = made[0].item.sec else { panic!() };
+        assert!((h - 0.27).abs() < 0.015 && (made[0].start[2] + h / 2.0 - 1.0).abs() < 0.015, "{h} {}", made[0].start[2]);
     }
 
     #[test]

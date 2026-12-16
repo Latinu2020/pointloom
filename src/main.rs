@@ -75,7 +75,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
 /// `detect <files> -o out.dxf`: walls, floors, roofs and pipes as a DXF drawing.
 fn detect_cli(args: &[String]) -> anyhow::Result<()> {
     let out = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).map(PathBuf::from);
-    let inputs: Vec<PathBuf> = args.iter().filter(|a| a.ends_with(".laz") || a.ends_with(".las") || a.ends_with(".e57")).map(PathBuf::from).collect();
+    let inputs: Vec<PathBuf> = args.iter().filter(|a| [".laz", ".las", ".e57", ".pts", ".xyz"].iter().any(|x| a.to_lowercase().ends_with(x))).map(PathBuf::from).collect();
     anyhow::ensure!(!inputs.is_empty(), "{}", usage());
     let out = out.unwrap_or_else(|| inputs[0].with_extension("dxf"));
     let never = AtomicBool::new(false);

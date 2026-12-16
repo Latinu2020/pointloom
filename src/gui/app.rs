@@ -368,7 +368,7 @@ impl App {
     }
 
     fn add(&mut self, paths: Vec<PathBuf>) {
-        let is_scan = |p: &Path| p.extension().is_some_and(|e| ["las", "laz", "e57"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let is_scan = |p: &Path| p.extension().is_some_and(|e| ["las", "laz", "e57", "pts", "xyz"].iter().any(|x| e.eq_ignore_ascii_case(x)));
         let before = self.files.len();
         for p in paths.into_iter().filter(|p| is_scan(p)) {
             if !self.files.contains(&p) {
@@ -386,7 +386,7 @@ impl App {
     }
 
     fn open(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter(tr!("Scanări LAS, LAZ, E57", "LAS, LAZ, E57 scans"), &["las", "laz", "e57"]).pick_files() {
+        if let Some(p) = rfd::FileDialog::new().add_filter(tr!("Scanări LAS, LAZ, E57, PTS, XYZ", "LAS, LAZ, E57, PTS, XYZ scans"), &["las", "laz", "e57", "pts", "xyz"]).pick_files() {
             self.add(p);
         }
     }
