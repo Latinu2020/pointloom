@@ -763,6 +763,17 @@ impl App {
         }
     }
 
+    fn save_pano_points(&mut self) {
+        let stations = self.pano.stations().to_vec();
+        if let Some(p) = rfd::FileDialog::new().add_filter("PLY", &["ply"]).set_file_name("panorama.ply").save_file() {
+            self.run(move |_, say| {
+                say(0.5, tr!("Scriu punctele din panorame", "Writing the points of the panoramas"));
+                super::pano::export_ply(&stations, &p).map_err(anyhow::Error::msg)?;
+                Ok(Done::Saved(p))
+            });
+        }
+    }
+
     fn save(&mut self, ext: &'static str) {
         let Some(mesh) = self.mesh.clone() else { return };
         let name = self.files.first().and_then(|f| f.file_stem()).map_or("model".into(), |s| s.to_string_lossy().into_owned());

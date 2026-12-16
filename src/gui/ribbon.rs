@@ -316,6 +316,12 @@ impl App {
                 self.pano.open = !open;
             }
         });
+        group(ui, p, tr!("Puncte", "Points"), |ui| {
+            let ready = self.job.is_none() && self.pano.has_depth();
+            if big(ui, p, icon::EXPORT, "PLY", tr!("Norul de puncte colorat din adâncimile panoramelor", "A coloured point cloud from the panoramas' depths"), ready, false) {
+                self.save_pano_points();
+            }
+        });
         group(ui, p, "Stereo", |ui| {
             let depth = self.pano.has_depth();
             for (mode, glyph, name, tip) in [

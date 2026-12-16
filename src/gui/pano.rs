@@ -48,9 +48,21 @@ pub struct Pano {
     fov: f32,
 }
 
+/// Where the pixel at `row`, `col` of a face's picture is in its distance file: InfiPoints stores each face's
+/// distances turned or mirrored its own way (found by laying them on the scan of the same project, both stations).
+fn stored(face: usize, side: usize, row: usize, col: usize) -> usize {
+    let (r, c) = match face {
+        0 | 4 => (col, row),
+        1 => (row, side - 1 - col),
+        3 => (side - 1 - row, col),
+        _ => (side - 1 - col, side - 1 - row),
+    };
+    r * side + c
+}
+
 /// A `pano_*.dist` file (a square of f32, the distance along each pixel's ray, 0 where nothing was seen) sampled on
-/// the corners of the `FINE` grid.
-fn depths(path: &Path) -> Option<Vec<f32>> {
+/// the corners of the `FINE` grid, upright as the picture.
+fn depths(path: &Path, face: usize) -> Option<Vec<f32>> {
     let data = std::fs::read(path).ok()?;
     let side = ((data.len() / 4) as f64).sqrt() as usize;
     if side == 0 || side * side * 4 != data.len() {
@@ -59,11 +71,54 @@ fn depths(path: &Path) -> Option<Vec<f32>> {
     let at = |i: usize| (i * side / FINE).min(side - 1);
     Some(
         (0..=FINE)
-            .flat_map(|j| (0..=FINE).map(move |i| (at(j) * side + at(i)) * 4))
+            .flat_map(|j| (0..=FINE).map(move |i| stored(face, side, at(j), at(i)) * 4))
             .map(|k| f32::from_le_bytes([data[k], data[k + 1], data[k + 2], data[k + 3]]))
             .map(|d| if d > 0.0 { d.min(FAR) } else { FAR })
             .collect(),
     )
+}
+
+/// Writes every station's depth faces as a coloured point cloud (binary PLY), in the scan's coordinates. Each
+/// pixel's distance runs along its own ray; pixels where nothing was seen (0) are left out. Returns the points.
+pub fn export_ply(stations: &[PathBuf], out: &Path) -> Result<usize, String> {
+    let mut data = Vec::new();
+    for dir in stations {
+        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
+        let pos = read("pos")?;
+        if pos.len() != 24 {
+            return Err(format!("{}: pos", dir.display()));
+        }
+        let at: [f64; 3] = std::array::from_fn(|k| f64::from_le_bytes(std::array::from_fn(|b| pos[k * 8 + b])));
+        for (face, (f, [c, u, v])) in FACES.iter().zip(CUBE).enumerate() {
+            let path = dir.join(format!("pano_{f}.png"));
+            let img = image::open(&path).map_err(|e| format!("{}: {e}", path.display()))?.to_rgb8();
+            let dist = read(&format!("pano_{f}.dist"))?;
+            let side = img.width() as usize;
+            if img.height() as usize != side || dist.len() != side * side * 4 {
+                return Err(format!("{}: pano_{f}.dist", dir.display()));
+            }
+            for (i, rgb) in img.pixels().enumerate() {
+                let d = &dist[stored(face, side, i / side, i % side) * 4..];
+                let d = f32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+                if !(d > 0.0 && d.is_finite()) {
+                    continue;
+                }
+                let (s, t) = (((i % side) as f32 + 0.5) / side as f32, ((i / side) as f32 + 0.5) / side as f32);
+                let p = [0, 1, 2].map(|k| c[k] + u[k] * (2.0 * s - 1.0) + v[k] * (1.0 - 2.0 * t));
+                let reach = d / p.iter().map(|a| a * a).sum::<f32>().sqrt();
+                for k in 0..3 {
+                    data.extend_from_slice(&(at[k] + (p[k] * reach) as f64).to_le_bytes());
+                }
+                data.extend_from_slice(&rgb.0);
+            }
+        }
+    }
+    let points = data.len() / 27;
+    let head = format!("ply\nformat binary_little_endian 1.0\nelement vertex {points}\nproperty double x\nproperty double y\nproperty double z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n");
+    let mut all = head.into_bytes();
+    all.append(&mut data);
+    std::fs::write(out, all).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(points)
 }
 
 /// The station folders of the project `scan` belongs to (`<project>/Index/Grid.pts` has `<project>/pano/panos/<n>`).
@@ -90,6 +145,10 @@ impl Pano {
         self.open = !self.stations.is_empty();
     }
 
+    pub fn stations(&self) -> &[PathBuf] {
+        &self.stations
+    }
+
     pub fn count(&self) -> usize {
         self.stations.len()
     }
@@ -101,7 +160,7 @@ impl Pano {
             let size = [img.width() as usize, img.height() as usize];
             self.faces.push(ctx.load_texture(format!("pano_{f}"), egui::ColorImage::from_rgb(size, &img), egui::TextureOptions::LINEAR));
         }
-        self.depth = FACES.iter().filter_map(|f| depths(&self.stations[self.at].join(format!("pano_{f}.dist")))).collect();
+        self.depth = FACES.iter().enumerate().filter_map(|(k, f)| depths(&self.stations[self.at].join(format!("pano_{f}.dist")), k)).collect();
         if self.depth.len() != FACES.len() {
             self.depth.clear();
         }
@@ -225,5 +284,36 @@ impl Pano {
             self.faces.clear();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_face_has_its_own_storage_order() {
+        // the pixel in the first row, second column of a 3 x 3 face
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|f| stored(f, 3, 0, 1)), [3, 1, 5, 7, 3, 5]);
+    }
+
+    #[test]
+    fn depth_faces_become_points_around_the_scanner() {
+        let dir = std::env::temp_dir().join(format!("pointloom_pano_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pos: Vec<u8> = [10.0f64, 20.0, 30.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("pos"), pos).unwrap();
+        for f in FACES {
+            image::RgbImage::new(1, 1).save(dir.join(format!("pano_{f}.png"))).unwrap();
+            // only the face ahead saw something, 2 m away
+            std::fs::write(dir.join(format!("pano_{f}.dist")), (if f == "f" { 2.0f32 } else { 0.0 }).to_le_bytes()).unwrap();
+        }
+        let out = dir.join("out.ply");
+        assert_eq!(export_ply(&[dir.clone()], &out), Ok(1));
+        let data = std::fs::read(&out).unwrap();
+        let end = data.windows(11).position(|w| w == b"end_header\n").unwrap() + 11;
+        let y = f64::from_le_bytes(data[end + 8..end + 16].try_into().unwrap());
+        assert!((y - 22.0).abs() < 1e-9, "{y}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
