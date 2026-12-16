@@ -269,6 +269,7 @@ impl App {
                 for (c, name) in crate::processing::loa::COLOURS.iter().zip(["≤ 5 mm", "5–15 mm", "15–50 mm"]) {
                     ui.label(RichText::new(format!("■ {name}")).size(11.5).color(Color32::from_rgb(c.1[0], c.1[1], c.1[2])));
                 }
+                ui.label(RichText::new(tr!("■ fără element", "■ no element")).size(11.5).color(p.dim));
             });
         }
     }

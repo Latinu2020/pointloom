@@ -509,6 +509,11 @@ impl App {
                     let roles: Vec<String> = self.model.members.iter().map(|m| format!("{:?} {} {:.2}", m.role, m.item.name, m.length)).collect();
                     let _ = std::fs::write(out, format!("{n} new, {} fittings\n{}\n", self.model.fittings.len(), roles.join("\n")));
                 }
+                // tests: POINTLOOM_FINE presses the Fine fit button
+                if let (true, Some(c)) = (std::env::var_os("POINTLOOM_FINE").is_some(), self.cloud.clone()) {
+                    self.model.fine_fit(&c);
+                    eprintln!("{}", self.model.said());
+                }
                 // tests: POINTLOOM_REPORT=<csv> writes the deviation report, POINTLOOM_MAP shows the map
                 if let (Ok(out), Some(text)) = (std::env::var("POINTLOOM_REPORT"), self.loa_report()) {
                     let _ = std::fs::write(out, text);

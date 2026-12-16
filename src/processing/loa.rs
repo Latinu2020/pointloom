@@ -164,6 +164,8 @@ pub struct Dev {
     pub p95: f64,
     /// the share within 5 mm
     pub within5: f64,
+    /// the rms of those within 10 mm: the element's own surface, without flanges and supports beside it
+    pub close: f64,
 }
 
 impl Dev {
@@ -175,9 +177,11 @@ impl Dev {
         let n = off.len();
         let rms = (off.iter().map(|d| d * d).sum::<f64>() / n as f64).sqrt();
         let within5 = off.iter().filter(|d| **d <= 0.005).count() as f64 / n as f64;
+        let (sum, count) = off.iter().filter(|d| **d <= 0.01).fold((0.0, 0usize), |a, d| (a.0 + d * d, a.1 + 1));
+        let close = (sum / count.max(1) as f64).sqrt();
         let at = ((n - 1) as f64 * 0.95).round() as usize;
         let p95 = *off.select_nth_unstable_by(at, f64::total_cmp).1;
-        Dev { points: n, rms, p95, within5 }
+        Dev { points: n, rms, p95, within5, close }
     }
 
     /// `None` with too few points to say.
@@ -190,6 +194,17 @@ pub fn deviation(cloud: &Cloud, m: &Member, keep: &(dyn Fn(&[f32; 3]) -> bool + 
     Dev::of(near(cloud, m, keep).into_iter().map(|p| p.1).collect())
 }
 
+fn role(r: Role, english: bool) -> String {
+    let ro = match r {
+        Role::Pipe => "Țeavă",
+        Role::Beam => "Grindă",
+        Role::Column => "Stâlp",
+        Role::Wall => "Perete",
+        Role::Slab => "Placă",
+    };
+    if english { format!("{r:?}") } else { ro.into() }
+}
+
 /// The report as a table. A Romanian Excel wants `;` between cells and a decimal comma.
 pub fn csv(cloud: &Cloud, members: &[Member], keep: &(dyn Fn(&[f32; 3]) -> bool + Sync), english: bool) -> String {
     let sep = if english { "," } else { ";" };
@@ -198,9 +213,9 @@ pub fn csv(cloud: &Cloud, members: &[Member], keep: &(dyn Fn(&[f32; 3]) -> bool 
         if english { s } else { s.replace('.', ",") }
     };
     let head = if english {
-        "element,role,x (m),y (m),z (m),length (m),points,rms (mm),95% (mm),within 5 mm (%),level"
+        "element,role,start x (m),start y (m),start z (m),length (m),points,rms (mm),95% (mm),within 5 mm (%),rms of points within 10 mm (mm),level"
     } else {
-        "element;rol;x (m);y (m);z (m);lungime (m);puncte;rms (mm);95% (mm);sub 5 mm (%);nivel"
+        "element;rol;start x (m);start y (m);start z (m);lungime (m);puncte;rms (mm);95% (mm);sub 5 mm (%);rms puncte sub 10 mm (mm);nivel"
     };
     let mut out = format!("\u{feff}{head}\n");
     let mut count = std::collections::BTreeMap::new();
@@ -209,7 +224,7 @@ pub fn csv(cloud: &Cloud, members: &[Member], keep: &(dyn Fn(&[f32; 3]) -> bool 
         let level = d.loa().unwrap_or("-");
         *count.entry(level).or_insert(0) += 1;
         let at = [0, 1, 2].map(|k| num(cloud.origin[k] + m.start[k], 3));
-        let cells = [m.item.name.replace([',', ';'], " "), format!("{:?}", m.role), at[0].clone(), at[1].clone(), at[2].clone(), num(m.length, 3), d.points.to_string(), num(d.rms * 1000.0, 1), num(d.p95 * 1000.0, 1), num(d.within5 * 100.0, 0), level.to_string()];
+        let cells = [m.item.name.replace([',', ';'], " "), role(m.role, english), at[0].clone(), at[1].clone(), at[2].clone(), num(m.length, 3), d.points.to_string(), num(d.rms * 1000.0, 1), num(d.p95 * 1000.0, 1), num(d.within5 * 100.0, 0), num(d.close * 1000.0, 1), level.to_string()];
         out += &(cells.join(sep) + "\n");
     }
     out += "\n";
@@ -293,6 +308,14 @@ mod tests {
         assert!((distance(&slab, [1.0, 0.0, 1.104]).unwrap() - 0.004).abs() < 1e-9);
         assert!((distance(&slab, [1.0, 0.0, 0.89]).unwrap() - 0.01).abs() < 1e-9);
         assert_eq!(Dev { points: 100, p95: 0.004, ..Default::default() }.loa(), Some("LOA40"));
+    }
+
+    #[test]
+    fn the_romanian_report_has_semicolons_and_decimal_commas() {
+        let cloud = Cloud::from_points(Vec::new());
+        let m = Member { role: Role::Wall, item: Item { name: "W".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, start: [1.5, 0.0, 0.0], axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: 3.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        let text = csv(&cloud, &[m], &|_| true, false);
+        assert!(text.starts_with('\u{feff}') && text.contains("W;Perete;1,500;0,000;0,000;3,000;0;0,0;0,0;0;0,0;-"), "{text}");
     }
 
     /// POINTLOOM_SCAN and POINTLOOM_PROJECT: each pipe of the project before and after the fine fit, on the thinned
