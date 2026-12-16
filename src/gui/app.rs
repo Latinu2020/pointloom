@@ -840,7 +840,8 @@ impl App {
             return;
         }
         let p = self.pal();
-        egui::SidePanel::left("left").exact_width(300.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
+        // drag its edge to make it wider
+        egui::SidePanel::left("left").default_width(300.0).width_range(280.0..=560.0).resizable(true).frame(panel(&p)).show(ctx, |ui| {
             // the main button stays at the bottom, always in sight
             egui::TopBottomPanel::bottom("go").frame(egui::Frame::none()).show_separator_line(false).show_inside(ui, |ui| {
                 ui.add_space(8.0);
@@ -1050,7 +1051,7 @@ impl App {
             return;
         }
         let p = self.pal();
-        egui::SidePanel::right("right").exact_width(250.0).resizable(false).frame(panel(&p)).show(ctx, |ui| {
+        egui::SidePanel::right("right").default_width(250.0).width_range(230.0..=480.0).resizable(true).frame(panel(&p)).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 // nothing is wider than the panel: a long row would push the buttons out of sight
                 ui.set_max_width(ui.available_width());
