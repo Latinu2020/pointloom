@@ -483,7 +483,8 @@ impl Modeller {
             }
         }
         // walls in one another's place are cut back before their openings are looked for
-        better += fit::trim_walls(&mut members);
+        let cut = fit::trim_walls(&mut members);
+        better += cut;
         // doors and windows, where the walls now stand
         for m in members.iter_mut().filter(|m| m.role == Role::Wall) {
             let found = crate::processing::openings::find(cloud, m, &inside);
@@ -497,7 +498,7 @@ impl Modeller {
             self.members = members;
             self.inset = None;
         }
-        self.said = tr!(format!("{better} elemente potrivite mai fin, {holes} goluri de uși și ferestre; {joined} țevi cu racorduri au rămas cum erau."), format!("{better} elements fitted more finely, {holes} door and window openings; {joined} pipes with fittings left as they were.")).into();
+        self.said = tr!(format!("{better} elemente potrivite mai fin, {cut} pereți suprapuși tăiați sau scoși, {holes} goluri de uși și ferestre; {joined} țevi cu racorduri au rămas cum erau."), format!("{better} elements fitted more finely, {cut} overlapping walls cut or removed, {holes} door and window openings; {joined} pipes with fittings left as they were.")).into();
     }
 
     /// Takes the detected walls as modelled walls (in the section box, when it is on), leaving out those already there.

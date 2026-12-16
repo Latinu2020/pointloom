@@ -110,12 +110,19 @@ def survey_shift(base, east_north_elev_ft, angle):
         raise ValueError("the project has no shared coordinates (the survey point is at 0): the model would land %.0f km away. "
                          "Acquire coordinates from the linked point cloud first, or use IN[1] = [x, y, z]" % (max(abs(v) for v in shift) / 1000.0))
     return shift
-def square(a, b, points=(), limit=0.5):
+def moved(a, b):
+    """How far (m) the ends of a-b move when it is turned onto Revit's nearest axis."""
+    ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+    return math.hypot(b[0] - a[0], b[1] - a[1]) / 2.0 * abs(math.sin(math.radians(ang - 90.0 * round(ang / 90.0))))
+
+
+def square(a, b, points=(), limit=0.015):
     """a, b and points turned about the middle of a-b (plan only) so that a-b runs along Revit's X or Y, when it is
-    already within `limit` degrees of it (else unchanged). Revit warns about every element a hair off its axes."""
+    close enough that no end moves more than `limit` metres (else unchanged). Revit warns about every element a hair off
+    its axes."""
     ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
     off = ang - 90.0 * round(ang / 90.0)
-    if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6 or abs(off) < 1e-9 or abs(off) > limit:
+    if abs(off) < 1e-9 or moved(a, b) > limit:
         return [list(p) for p in [a, b] + list(points)]
     c, s = math.cos(math.radians(-off)), math.sin(math.radians(-off))
     mx, my = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
@@ -318,7 +325,7 @@ try:
                 report.append("tee at pipes %d/%d/%d not created (a branch not at 90 degrees cannot be made by the API; add it by hand): %s" % (run[0], run[1], br[0], e))
         report.append("elbows: %d of %d, tees: %d of %d" % (ne, len(model["elbows"]), nt, len(model["tees"])))
         # 4. beams and columns, from family types named like the profile
-        nf, squared = 0, 0
+        nf, squared = 0, []
         for i, fr in sorted(model["frames"].items()):
             column = fr["role"] == "column"
             sym = find_symbol(BuiltInCategory.OST_StructuralColumns if column else BuiltInCategory.OST_StructuralFraming, fr["name"])
@@ -334,7 +341,8 @@ try:
                     sym.Activate()
                     doc.Regenerate()
                 ends = square(fr["a"], fr["b"])
-                squared += ends[0] != list(fr["a"])
+                if ends[0] != list(fr["a"]):
+                    squared.append(moved(fr["a"], fr["b"]))
                 a, b = pt(ends[0], shift), pt(ends[1], shift)
                 ang = section_angle(fr["a"], fr["b"], fr.get("xdir", [1, 0, 0]), column)
                 if column:
@@ -366,7 +374,8 @@ try:
                     report.append("wall: " + note)
                 openings = w.get("openings", [])
                 turned = square(w["a"], w["b"], [o[k] for o in openings for k in ("a", "b")])
-                squared += turned[0] != list(w["a"])
+                if turned[0] != list(w["a"]):
+                    squared.append(moved(w["a"], w["b"]))
                 a, b = pt(turned[0], shift), pt(turned[1], shift)
                 wall = Wall.Create(doc, Line.CreateBound(XYZ(a.X, a.Y, a.Z), XYZ(b.X, b.Y, a.Z)), wt.Id, level.Id, w["height"] * FEET, a.Z - level.Elevation, False, False)
                 nw += 1
@@ -388,7 +397,7 @@ try:
         if no:
             report.append("door and window openings cut: %d" % no)
         if squared:
-            report.append("walls and beams within 0.5 degrees of Revit's axes were set exactly on them: %d (ends moved by up to half their length x the angle)" % squared)
+            report.append("walls and beams a hair off Revit's axes set exactly on them: %d (ends moved at most %.1f mm)" % (len(squared), max(squared) * 1000.0))
         # 6. slabs: the top outline at its height (Revit 2022 and later)
         ns = 0
         # only real floors: FloorType also covers foundation slabs

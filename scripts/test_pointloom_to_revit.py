@@ -10,6 +10,12 @@ square = ns["square"]
 a, b, p = square([0.0, 0.0, 1.0], [10.0, 0.014, 1.0], [[5.0, 0.007, 2.0]])
 assert abs(a[1] - b[1]) < 1e-9 and abs(a[1] - 0.007) < 1e-6 and abs(p[0] - 5.0) < 1e-9 and p[2] == 2.0, (a, b, p)
 assert square([0.0, 0.0, 0.0], [10.0, 5.0, 0.0]) == [[0.0, 0.0, 0.0], [10.0, 5.0, 0.0]]
+# 40 m at 0.1 degrees would move its ends 35 mm: left as scanned
+assert square([0.0, 0.0, 0.0], [40.0, 0.07, 0.0]) == [[0.0, 0.0, 0.0], [40.0, 0.07, 0.0]]
+import json
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pointloom_to_revit.dyn"), encoding="utf-8") as f:
+    nodes = json.load(f)["Nodes"]
+assert [n["Code"] for n in nodes if n.get("NodeType") == "PythonScriptNode"] == [src], "run: python scripts/make_dyn.py"
 
 sample = "\n".join([
     "pointloom-revit\t1", "base\t436000.000\t919000.000\t12.000",

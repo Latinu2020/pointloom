@@ -725,6 +725,7 @@ pub fn same_wall(a: &Member, b: &Member) -> bool {
 /// Cuts away what a wall shares with a larger one in its plane (Revit flags any overlap as two walls in one place):
 /// the smaller loses the shared part along its length or its height, whichever leaves less of it uncovered, and goes
 /// when nothing of 0.3 m is left. Returns how many walls were cut or removed. Openings of a cut wall are cleared.
+/// shortcut: a wall overlapping only at a corner loses the whole strip, not just the corner; split it in two if it shows.
 pub fn trim_walls(members: &mut Vec<Member>) -> usize {
     let size = |m: &Member| if let Section::Rect { w, h } = m.item.sec { (w, h) } else { (0.0, 0.0) };
     let area = |m: &Member| size(m).0 * m.length;
