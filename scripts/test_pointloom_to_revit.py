@@ -6,6 +6,10 @@ ns = {"math": math}
 exec(src.split("# --- parse start")[1].split("# --- parse end")[0].split("\n", 1)[1], ns)
 parse = ns["parse"]
 survey_shift = ns["survey_shift"]
+square = ns["square"]
+a, b, p = square([0.0, 0.0, 1.0], [10.0, 0.014, 1.0], [[5.0, 0.007, 2.0]])
+assert abs(a[1] - b[1]) < 1e-9 and abs(a[1] - 0.007) < 1e-6 and abs(p[0] - 5.0) < 1e-9 and p[2] == 2.0, (a, b, p)
+assert square([0.0, 0.0, 0.0], [10.0, 5.0, 0.0]) == [[0.0, 0.0, 0.0], [10.0, 5.0, 0.0]]
 
 sample = "\n".join([
     "pointloom-revit\t1", "base\t436000.000\t919000.000\t12.000",

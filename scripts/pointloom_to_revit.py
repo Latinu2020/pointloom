@@ -110,6 +110,18 @@ def survey_shift(base, east_north_elev_ft, angle):
         raise ValueError("the project has no shared coordinates (the survey point is at 0): the model would land %.0f km away. "
                          "Acquire coordinates from the linked point cloud first, or use IN[1] = [x, y, z]" % (max(abs(v) for v in shift) / 1000.0))
     return shift
+def square(a, b, points=(), limit=0.5):
+    """a, b and points turned about the middle of a-b (plan only) so that a-b runs along Revit's X or Y, when it is
+    already within `limit` degrees of it (else unchanged). Revit warns about every element a hair off its axes."""
+    ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+    off = ang - 90.0 * round(ang / 90.0)
+    if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6 or abs(off) < 1e-9 or abs(off) > limit:
+        return [list(p) for p in [a, b] + list(points)]
+    c, s = math.cos(math.radians(-off)), math.sin(math.radians(-off))
+    mx, my = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
+    return [[mx + (p[0] - mx) * c - (p[1] - my) * s, my + (p[0] - mx) * s + (p[1] - my) * c, p[2]] for p in [a, b] + list(points)]
+
+
 # --- parse end ---
 
 
@@ -306,7 +318,7 @@ try:
                 report.append("tee at pipes %d/%d/%d not created (a branch not at 90 degrees cannot be made by the API; add it by hand): %s" % (run[0], run[1], br[0], e))
         report.append("elbows: %d of %d, tees: %d of %d" % (ne, len(model["elbows"]), nt, len(model["tees"])))
         # 4. beams and columns, from family types named like the profile
-        nf = 0
+        nf, squared = 0, 0
         for i, fr in sorted(model["frames"].items()):
             column = fr["role"] == "column"
             sym = find_symbol(BuiltInCategory.OST_StructuralColumns if column else BuiltInCategory.OST_StructuralFraming, fr["name"])
@@ -321,7 +333,9 @@ try:
                 if not sym.IsActive:
                     sym.Activate()
                     doc.Regenerate()
-                a, b = pt(fr["a"], shift), pt(fr["b"], shift)
+                ends = square(fr["a"], fr["b"])
+                squared += ends[0] != list(fr["a"])
+                a, b = pt(ends[0], shift), pt(ends[1], shift)
                 ang = section_angle(fr["a"], fr["b"], fr.get("xdir", [1, 0, 0]), column)
                 if column:
                     low, high = (a, b) if a.Z <= b.Z else (b, a)
@@ -350,7 +364,10 @@ try:
                     break
                 if note:
                     report.append("wall: " + note)
-                a, b = pt(w["a"], shift), pt(w["b"], shift)
+                openings = w.get("openings", [])
+                turned = square(w["a"], w["b"], [o[k] for o in openings for k in ("a", "b")])
+                squared += turned[0] != list(w["a"])
+                a, b = pt(turned[0], shift), pt(turned[1], shift)
                 wall = Wall.Create(doc, Line.CreateBound(XYZ(a.X, a.Y, a.Z), XYZ(b.X, b.Y, a.Z)), wt.Id, level.Id, w["height"] * FEET, a.Z - level.Elevation, False, False)
                 nw += 1
                 # doors and windows as rectangular openings cut in the wall; a wall with openings is not joined at its
@@ -358,10 +375,10 @@ try:
                 if w.get("openings"):
                     WallUtils.DisallowWallJoinAtEnd(wall, 0)
                     WallUtils.DisallowWallJoinAtEnd(wall, 1)
-                for o in w.get("openings", []):
+                for k in range(len(openings)):
                     try:
                         doc.Regenerate()
-                        doc.Create.NewOpening(wall, pt(o["a"], shift), pt(o["b"], shift))
+                        doc.Create.NewOpening(wall, pt(turned[2 + 2 * k], shift), pt(turned[3 + 2 * k], shift))
                         no += 1
                     except Exception as e:
                         report.append("opening not cut: %s" % e)
@@ -370,6 +387,8 @@ try:
         report.append("walls created: %d of %d" % (nw, len(model["walls"])))
         if no:
             report.append("door and window openings cut: %d" % no)
+        if squared:
+            report.append("walls and beams within 0.5 degrees of Revit's axes were set exactly on them: %d (ends moved by up to half their length x the angle)" % squared)
         # 6. slabs: the top outline at its height (Revit 2022 and later)
         ns = 0
         # only real floors: FloorType also covers foundation slabs

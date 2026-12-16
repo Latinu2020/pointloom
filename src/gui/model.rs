@@ -470,13 +470,6 @@ impl Modeller {
                 if crate::processing::loa::fine_plane(cloud, m, &inside) {
                     better += 1;
                 }
-                // doors and windows, where the wall now stands
-                if m.role == Role::Wall {
-                    let found = crate::processing::openings::find(cloud, m, &inside);
-                    holes += found.len();
-                    better += usize::from(found != m.outline);
-                    m.outline = found;
-                }
                 continue;
             }
             if m.role != Role::Pipe {
@@ -489,7 +482,17 @@ impl Modeller {
                 better += 1;
             }
         }
+        // walls in one another's place are cut back before their openings are looked for
+        better += fit::trim_walls(&mut members);
+        // doors and windows, where the walls now stand
+        for m in members.iter_mut().filter(|m| m.role == Role::Wall) {
+            let found = crate::processing::openings::find(cloud, m, &inside);
+            holes += found.len();
+            better += usize::from(found != m.outline);
+            m.outline = found;
+        }
         if better > 0 {
+            (self.selected, self.second) = (None, None);
             self.keep();
             self.members = members;
             self.inset = None;

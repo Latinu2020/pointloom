@@ -722,6 +722,55 @@ pub fn same_wall(a: &Member, b: &Member) -> bool {
         && (e[0] * d[0] + e[1] * d[1]).abs() < 0.5 * width(a).max(width(b)) && e[2].abs() < 1.0
 }
 
+/// Cuts away what a wall shares with a larger one in its plane (Revit flags any overlap as two walls in one place):
+/// the smaller loses the shared part along its length or its height, whichever leaves less of it uncovered, and goes
+/// when nothing of 0.3 m is left. Returns how many walls were cut or removed. Openings of a cut wall are cleared.
+pub fn trim_walls(members: &mut Vec<Member>) -> usize {
+    let size = |m: &Member| if let Section::Rect { w, h } = m.item.sec { (w, h) } else { (0.0, 0.0) };
+    let area = |m: &Member| size(m).0 * m.length;
+    let (mut queue, mut done): (Vec<Member>, Vec<Member>) = std::mem::take(members).into_iter().partition(|m| m.role == Role::Wall);
+    // the largest last, so it is taken first
+    queue.sort_by(|a, b| area(a).total_cmp(&area(b)));
+    let others = done.len();
+    let mut cut = 0;
+    'next: while let Some(m) = queue.pop() {
+        for k in done[others..].iter() {
+            let (d, e) = (k.xdir, sub(m.start, k.start));
+            let ((wk, hk), (wm, hm)) = (size(k), size(&m));
+            if dot(d, m.xdir).abs() < 0.996 || (e[1] * d[0] - e[0] * d[1]).abs() >= (hk + hm) / 2.0 {
+                continue;
+            }
+            // along the larger wall and up, both measured from its start
+            let (u, z) = (e[0] * d[0] + e[1] * d[1], e[2]);
+            let (u0, u1, z0, z1) = (u - wm / 2.0, u + wm / 2.0, z, z + m.length);
+            let (su, sz) = (u1.min(wk / 2.0) - u0.max(-wk / 2.0), z1.min(k.length) - z0.max(0.0));
+            if su <= 0.001 || sz <= 0.001 {
+                continue;
+            }
+            let along = su * (m.length - sz) <= sz * (wm - su);
+            let pieces = if along { [(u0, -wk / 2.0, z0, z1), (wk / 2.0, u1, z0, z1)] } else { [(u0, u1, z0, 0.0), (u0, u1, k.length, z1)] };
+            for (a, b, low, high) in pieces {
+                if b - a < 0.3 || high - low < 0.3 {
+                    continue;
+                }
+                let mut p = m.clone();
+                let shift = (a + b) / 2.0 - u;
+                // m.xdir may run against the larger wall's: move along d
+                p.start = add(add(m.start, mul(d, shift)), [0.0, 0.0, low - z]);
+                p.length = high - low;
+                p.item.sec = Section::Rect { w: b - a, h: hm };
+                p.outline.clear();
+                queue.push(p);
+            }
+            cut += 1;
+            continue 'next;
+        }
+        done.push(m);
+    }
+    *members = done;
+    cut
+}
+
 /// True when `a` lies along `b`: parallel, on its axis, and over half of the shorter one's length shared.
 pub fn same_run(a: &Member, b: &Member) -> bool {
     if dot(a.axis, b.axis).abs() < 0.98 {
@@ -1320,6 +1369,18 @@ mod tests {
             }
         }
         pts
+    }
+
+    #[test]
+    fn walls_in_one_place_are_cut_back() {
+        let wall = |x: f64, z: f64, w: f64, height: f64| Member { role: Role::Wall, item: Item { name: "W".into(), sec: Section::Rect { w, h: 0.2 } }, start: [x, 0.0, z], axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: height, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        // one above another with 0.3 m shared, one inside the first, one apart
+        let mut v = vec![wall(0.0, 0.0, 8.0, 14.0), wall(0.0, 13.7, 6.0, 2.6), wall(1.0, 0.0, 3.0, 3.0), wall(20.0, 0.0, 3.0, 3.0)];
+        assert_eq!(trim_walls(&mut v), 2);
+        assert_eq!(v.len(), 3);
+        let top = v.iter().find(|m| m.start[2] > 1.0).unwrap();
+        assert!((top.start[2] - 14.0).abs() < 1e-9 && (top.length - 2.3).abs() < 1e-9, "{:?}", top);
+        assert_eq!(trim_walls(&mut v), 0);
     }
 
     #[test]
