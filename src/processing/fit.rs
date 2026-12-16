@@ -704,6 +704,32 @@ pub fn ports(f: &Fitting) -> Vec<P3> {
     }
 }
 
+/// True when an end of `m` sits at `port` of a fitting.
+pub fn ends_at(m: &Member, port: P3) -> bool {
+    let end = add(m.start, mul(m.axis, m.length));
+    [m.start, end].iter().any(|&p| dot(sub(p, port), sub(p, port)) < 0.05 * 0.05)
+}
+
+/// The pipes of the run `from` belongs to: every pipe joined to it through elbows and tees, itself included, in order.
+pub fn run_of(members: &[Member], fittings: &[Fitting], from: usize) -> Vec<usize> {
+    let joined: Vec<Vec<usize>> = fittings.iter().map(|f| (0..members.len()).filter(|&i| members[i].role == Role::Pipe && ports(f).iter().any(|&p| ends_at(&members[i], p))).collect()).collect();
+    let mut run = vec![from];
+    let mut k = 0;
+    while k < run.len() {
+        let at = run[k];
+        for group in joined.iter().filter(|g| g.contains(&at)) {
+            for &i in group {
+                if !run.contains(&i) {
+                    run.push(i);
+                }
+            }
+        }
+        k += 1;
+    }
+    run.sort_unstable();
+    run
+}
+
 /// How far the axes of `a` and `b` pass from each other, the point on `a`, and where both points lie along their axes.
 fn meet(a: &Member, b: &Member) -> Option<(f64, P3, f64, f64)> {
     let w0 = sub(a.start, b.start);

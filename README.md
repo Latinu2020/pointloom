@@ -13,7 +13,7 @@
 
 </div>
 
-Pointloom is a native desktop app and command line tool for working with laser-scan point clouds (**LAS, LAZ, E57**). It reconstructs a clean surface, recognises walls, floors and pipes, and cuts verified plan, façade and terrain contours, ready for **DXF** export to AutoCAD or Revit. The interface comes in **English and Romanian** (EN / RO button in the top bar).
+Pointloom is a native desktop app and command line tool for working with laser-scan point clouds (**LAS, LAZ, E57**). It reconstructs a clean surface, recognises walls, floors and pipes, and cuts verified plan, faÃ§ade and terrain contours, ready for **DXF** export to AutoCAD or Revit. The interface comes in **English and Romanian** (EN / RO button in the top bar).
 
 ## Download
 
@@ -25,10 +25,10 @@ Take `Pointloom-<version>-windows-x64.zip` from the [latest release](https://git
 |---|---|
 | **Mesh** | A clean surface that follows the points and stays open where there are none, or a closed solid (Poisson) for 3D printing. Export to OBJ, PLY (with the scan's coordinates and colours) or STL. |
 | **Objects** | Detects walls, floors, sloped planes and pipes (diameter and axis included), colours them in the 3D view and exports them to DXF. Wrong detections can be deleted before export. |
-| **Contours** | A plan section at a height you choose, a vertical façade section in a direction you choose, or terrain contour lines at an interval you choose. |
+| **Contours** | A plan section at a height you choose, a vertical faÃ§ade section in a direction you choose, or terrain contour lines at an interval you choose. |
 | **Verification** | The contour is drawn over the points of its slice and reports the share of points within 3 cm and the mean deviation. A measure tool gives distances between two clicks. |
 | **DXF** | Metres, world coordinates, 3D polylines and 3D faces on named layers (below). |
-| **Modelling** | Fits catalogue elements (pipes DN, IPE, IPN, HEA, HEB, HEM, UPN, UPE, angles, hollow sections, walls, slabs) onto the scan by a click, or takes every pipe, steel profile and floor slab automatically, in one chain, without duplicates. Elbows and tees, section box, window selection (Shift + drag or the toolbar tool), Orbit, Pan and Window tools in the 3D toolbar, stepping through the elements with the arrow keys, end coordinates, split, review by coverage, a list of your own catalogues, project save with autosave, IFC export. |
+| **Modelling** | Fits catalogue elements (pipes DN, IPE, IPN, HEA, HEB, HEM, UPN, UPE, angles, hollow sections, walls, slabs) onto the scan by a click, or takes every pipe, steel profile and floor slab automatically, in one chain, without duplicates. Elbows and tees, picking a whole pipe run and resizing it at once, section box, window selection (Shift + drag or the toolbar tool), Orbit, Pan and Window tools in the 3D toolbar, stepping through the elements with the arrow keys, end coordinates, split, review by coverage, a list of your own catalogues, project save with autosave, IFC export. |
 | **Revit** | Exports the modelled elements as native Revit pipes, fittings, beams, columns, walls and slabs through a Dynamo graph (`pointloom_to_revit.dyn`, Dynamo 3.3 / Revit 2025) and its script. See below. |
 | **Large scans** | Several files at once, scans of tens of millions of points, evenly thinned above 8 million. GPU preview. |
 
@@ -43,7 +43,7 @@ Take `Pointloom-<version>-windows-x64.zip` from the [latest release](https://git
 ## Using it
 
 1. Drop one or more scans on the window (several files = one object) and press **Reconstruct surface**, or press **Detect objects**.
-2. Switch to **Contours**, pick *Plan*, *Façade* or *Terrain*, set the cut and press **Extract contour**.
+2. Switch to **Contours**, pick *Plan*, *FaÃ§ade* or *Terrain*, set the cut and press **Extract contour**.
 3. **Export** the mesh, or **Export DXF** the objects or the contours.
 
 Left mouse rotates, right mouse pans, the wheel zooms, double-click fits everything. `F` fit, `T` top view, `Ctrl+O` open, `Ctrl+S` save.
@@ -81,7 +81,7 @@ Options: `--quality rapid|normal|fin`, `--solid`, `--cell <m>`, `--smooth 0..10`
 ## How it works
 
 - **Reading** (`cloud.rs`): all files in parallel; E57 scans keep their pose and colour.
-- **Surface** (`surface.rs`): even points → normals → normals aligned between neighbours → signed distance on a sparse grid → zero level surface. Faces appear only where there are points.
+- **Surface** (`surface.rs`): even points â†’ normals â†’ normals aligned between neighbours â†’ signed distance on a sparse grid â†’ zero level surface. Faces appear only where there are points.
 - **Closed solid** (`poisson.rs`): Poisson reconstruction on a grid.
 - **Objects** (`detect.rs`): planes grow from points with the same normal on the same plane; from what remains, RANSAC finds cylinders. Strips of a pipe wall are not reported as walls.
 - **Contours** (`contour.rs`): the slice is put on a grid, thinned to a line and traced; the terrain is the lowest point of each cell (no roofs or trees), with lines by marching squares.
@@ -90,7 +90,7 @@ Options: `--quality rapid|normal|fin`, `--solid`, `--cell <m>`, `--smooth 0..10`
 ## Limitations
 
 - Detection is heuristic. It was tried on a church and on an industrial hall, not on a large collection. Small pipes, rods and stairs are not recognised.
-- A plan or façade contour follows the scanned face of a wall, not its centre line. Vertical sections are supported; a façade silhouette (elevation) is not.
+- A plan or faÃ§ade contour follows the scanned face of a wall, not its centre line. Vertical sections are supported; a faÃ§ade silhouette (elevation) is not.
 - The terrain is the bottom of the scan, as the scans carry no ground classification.
 - Output formats: OBJ, PLY, STL and DXF. No PDF or DWG.
 - Windows is the tested platform.

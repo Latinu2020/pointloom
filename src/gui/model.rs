@@ -216,6 +216,45 @@ impl Modeller {
         hit.len()
     }
 
+    /// Picks the whole run of the selected pipe: every pipe joined to it by elbows and tees.
+    fn pick_run(&mut self) {
+        let Some(i) = self.selected else { return };
+        let run = fit::run_of(&self.members, &self.fittings, i);
+        self.group = run.iter().copied().filter(|&j| j != i).collect();
+        self.second = None;
+        self.said = tr!(format!("Traseu: {} țevi alese. Profilul ales se aplică la toate.", run.len()), format!("Run: {} pipes picked. A size chosen now applies to all of them.", run.len()));
+    }
+
+    /// Gives the selected pipe, the other picked pipes and the fittings on them the size `item`; one undo step.
+    fn resize_pipes(&mut self, item: crate::processing::catalog::Item) {
+        let all: Vec<usize> = self.selected.into_iter().chain(self.group.iter().copied()).filter(|&i| self.members.get(i).is_some_and(|m| m.role == Role::Pipe)).collect();
+        let group = self.group.clone();
+        self.keep();
+        self.group = group;
+        let picked: Vec<Member> = all.iter().map(|&i| self.members[i].clone()).collect();
+        let on = |p: [f64; 3]| picked.iter().any(|m| fit::ends_at(m, p));
+        // shortcut: a bend keeps its radius; join the pipes again if the new size needs the longer one
+        for f in &mut self.fittings {
+            let ports = fit::ports(f);
+            match f {
+                Fitting::Elbow { item: size, .. } if ports.iter().any(|&p| on(p)) => *size = item.clone(),
+                Fitting::Tee { run, branch, .. } => {
+                    if on(ports[0]) || on(ports[1]) {
+                        *run = item.clone();
+                    }
+                    if on(ports[2]) {
+                        *branch = item.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &i in &all {
+            self.members[i].item = item.clone();
+        }
+        self.said = tr!(format!("{} țevi: {}. Ctrl+Z anulează.", all.len(), item.name), format!("{} pipes: {}. Ctrl+Z undoes.", all.len(), item.name));
+    }
+
     /// Steps the pick to the next or previous element (the arrow keys) and looks at it.
     fn step_through(&mut self, forward: bool) {
         let n = self.members.len();
@@ -948,6 +987,7 @@ impl Modeller {
         ui.add_space(10.0);
         ui.separator();
         ui.label(RichText::new(tr!("Element selectat", "Selected element")).font(bold(14.5)));
+        let mut resized = None;
         egui::Grid::new("sheet").num_columns(2).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
             let dim = |t: &str| RichText::new(t).size(12.5).color(p.dim);
             ui.label(dim(tr!("Tip", "Type")));
@@ -976,7 +1016,11 @@ impl Modeller {
                             if let (Section::Rect { w, .. }, Section::Rect { h, .. }) = (m.item.sec, it.sec) {
                                 it.sec = Section::Rect { w, h };
                             }
-                            m.item = it;
+                            if m.role == Role::Pipe {
+                                resized = Some(it);
+                            } else {
+                                m.item = it;
+                            }
                         }
                     }
                 }
@@ -1013,6 +1057,17 @@ impl Modeller {
             ui.label(format!("{:.2}, {:.2}, {:.2}", m.axis[0], m.axis[1], m.axis[2]));
             ui.end_row();
         });
+        let pipe = m.role == Role::Pipe;
+        if let Some(it) = resized {
+            self.resize_pipes(it);
+        }
+        if let Some(i) = self.selected.filter(|_| pipe) {
+            let run = fit::run_of(&self.members, &self.fittings, i).len();
+            let b = egui::Button::new(tr!(format!("{}  Alege tot traseul ({run} țevi)", icon::PLUGS_CONNECTED), format!("{}  Pick the whole run ({run} pipes)", icon::PLUGS_CONNECTED)));
+            if ui.add_enabled(run > 1, b).on_hover_text(tr!("Țevile legate prin coturi și teuri. Un profil ales apoi se aplică la toate.", "The pipes joined by elbows and tees. A size chosen then applies to all of them.")).clicked() {
+                self.pick_run();
+            }
+        }
         if let Some(i) = self.selected.filter(|&i| i < self.members.len()) {
             ui.add_space(6.0);
             ui.label(RichText::new(tr!("Coordonatele capetelor (m)", "End coordinates (m)")).size(12.5).color(p.dim));
@@ -1336,6 +1391,22 @@ mod tests {
         let n = md.members.len();
         md.adopt_members(vec![pipe(0.0, 0.5)]);
         assert_eq!(md.members.len(), n);
+    }
+
+    #[test]
+    fn a_run_is_picked_and_resized_together() {
+        let pipe = |start: [f64; 3], axis: [f64; 3]| Member { role: Role::Pipe, item: Family::Pipe.items().remove(3), start, axis, xdir: [0.0, 0.0, 1.0], length: 2.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        // two pipes meeting at a corner, and one far off
+        let mut members = vec![pipe([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), pipe([2.0, 0.0, 0.0], [0.0, 1.0, 0.0]), pipe([20.0, 0.0, 0.0], [1.0, 0.0, 0.0])];
+        let fittings = fit::auto_connect(&mut members, &[], &|_| true);
+        assert_eq!(fittings.len(), 1);
+        let mut md = Modeller { members, fittings, selected: Some(0), ..Default::default() };
+        md.pick_run();
+        assert_eq!(md.group, vec![1]);
+        let big = Family::Pipe.items().remove(8);
+        md.resize_pipes(big.clone());
+        assert!(md.members[..2].iter().all(|m| m.item.name == big.name) && md.members[2].item.name != big.name);
+        assert!(matches!(&md.fittings[0], Fitting::Elbow { item, .. } if item.name == big.name));
     }
 
     #[test]
