@@ -327,7 +327,7 @@ pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64, Vec<
     let centre = [mid[0] + u[0] * cu + v[0] * cv, mid[1] + u[1] * cu + v[1] * cv, z];
     let (len, wid) = (hi[0] - lo[0], hi[1] - lo[1]);
     let share = (m * cell * cell / (len * wid)).min(1.0);
-    let outline: Vec<Vec<[f64; 2]>> = cell_outline(&seen, cell).iter().map(|r| simplify(r, 1.2 * cell)).filter(|r| r.len() >= 3).collect();
+    let outline = smooth(&cell_outline(&seen, cell), cell);
     Some(if len >= wid { (centre, [u[0], u[1], 0.0], len, wid, share, outline) } else { (centre, [v[0], v[1], 0.0], wid, len, share, outline) })
 }
 
@@ -335,8 +335,22 @@ pub fn slab(pts: &[P3], at: P3, tol: f64) -> Option<(P3, P3, f64, f64, f64, Vec<
 /// at least half a square metre (clockwise).
 fn cell_outline(cells: &std::collections::HashSet<(i64, i64)>, cell: f64) -> Vec<Vec<[f64; 2]>> {
     type V = (i64, i64);
+    // two cells meeting only at a corner would pinch the boundary there: fill one of the other two
+    let mut cells = cells.clone();
+    loop {
+        let fill: Vec<V> = cells
+            .iter()
+            .flat_map(|&(i, j)| [1i64, -1].into_iter().filter_map(move |d| Some((i, j, d))))
+            .filter(|&(i, j, d)| cells.contains(&(i + 1, j + d)) && !cells.contains(&(i + 1, j)) && !cells.contains(&(i, j + d)))
+            .map(|(i, j, _)| (i + 1, j))
+            .collect();
+        if fill.is_empty() {
+            break;
+        }
+        cells.extend(fill);
+    }
     let mut edges: std::collections::HashSet<(V, V)> = Default::default();
-    for &(i, j) in cells {
+    for &(i, j) in &cells {
         for (a, b) in [((i, j), (i + 1, j)), ((i + 1, j), (i + 1, j + 1)), ((i + 1, j + 1), (i, j + 1)), ((i, j + 1), (i, j))] {
             // an edge shared with a neighbour appears twice, in opposite directions: neither is on the boundary
             if !edges.remove(&(b, a)) {
@@ -371,8 +385,39 @@ fn cell_outline(cells: &std::collections::HashSet<(i64, i64)>, cell: f64) -> Vec
     // the biggest counter-clockwise ring is the outside; clockwise rings are holes
     let Some(outer) = rings.iter().enumerate().filter(|(_, r)| r.0 > 0.0).max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).map(|(k, _)| k) else { return Vec::new() };
     let mut out = vec![rings[outer].1.clone()];
-    out.extend(rings.iter().filter(|r| r.0 < -0.5).map(|r| r.1.clone()));
+    // holes are the clockwise rings inside the outside one (cells across a gap make rings of their own)
+    let outside = out[0].clone();
+    out.extend(rings.iter().filter(|r| r.0 < -0.5 && inside_ring(&outside, [(r.1[0][0] + r.1[1][0]) / 2.0, (r.1[0][1] + r.1[1][1]) / 2.0])).map(|r| r.1.clone()));
     out
+}
+
+/// The rings with only the corners that matter: simplified as far as they stay a boundary Revit and IFC accept
+/// (no edge crossing or touching another), down to the cell edges themselves.
+fn smooth(rings: &[Vec<[f64; 2]>], cell: f64) -> Vec<Vec<[f64; 2]>> {
+    let mut out = Vec::new();
+    for tol in [1.2 * cell, 0.6 * cell, 0.25 * cell, 1e-6] {
+        out = rings.iter().map(|r| simplify(r, tol)).filter(|r| r.len() >= 3).collect();
+        if clean_rings(&out) {
+            break;
+        }
+    }
+    out
+}
+
+/// True when no edge of any ring crosses or touches another one (neighbours in a ring share their corner).
+pub fn clean_rings(rings: &[Vec<[f64; 2]>]) -> bool {
+    let edges: Vec<(usize, usize, usize, [f64; 2], [f64; 2])> = rings.iter().enumerate().flat_map(|(n, r)| (0..r.len()).map(move |i| (n, i, r.len(), r[i], r[(i + 1) % r.len()]))).collect();
+    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        let v = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+        if v.abs() < 1e-9 { 0.0 } else { v.signum() }
+    };
+    let span = |a: f64, b: f64, c: f64, d: f64| a.min(b) <= c.max(d) + 1e-9 && c.min(d) <= a.max(b) + 1e-9;
+    edges.iter().enumerate().all(|(x, &(n, i, len, a, b))| {
+        edges[x + 1..].iter().all(|&(m, j, _, c, d)| {
+            (n == m && (j - i == 1 || j - i == len - 1))
+                || !(side(a, b, c) * side(a, b, d) <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0 && span(a[0], b[0], c[0], d[0]) && span(a[1], b[1], c[1], d[1]))
+        })
+    })
 }
 
 /// Douglas-Peucker on a closed polygon: the corners that matter at `tol`.
@@ -577,11 +622,16 @@ pub fn same_run(a: &Member, b: &Member) -> bool {
 /// True when a point (local coordinates) lies on a slab's top face: inside its outline, or its rectangle when it has none,
 /// and within 5 cm of its level.
 pub fn slab_contains(m: &Member, p: P3) -> bool {
+    slab_over(m, p, 0.05)
+}
+
+/// `slab_contains` for a point up to `dz` above or below the slab's top.
+pub fn slab_over(m: &Member, p: P3, dz: f64) -> bool {
     let Section::Rect { w, h } = m.item.sec else { return false };
     let d = [p[0] - m.start[0], p[1] - m.start[1]];
     let (t, s) = (d[0] * m.axis[0] + d[1] * m.axis[1], d[0] * m.xdir[0] + d[1] * m.xdir[1]);
     // the slab's start is the middle of its thickness: its top is half a thickness above
-    if (p[2] - (m.start[2] + h / 2.0)).abs() >= 0.05 {
+    if (p[2] - (m.start[2] + h / 2.0)).abs() >= dz {
         return false;
     }
     match m.outline.first() {
@@ -1125,6 +1175,16 @@ mod tests {
         let (_, _, len, wid, _, plan) = slab(&pts, [1.0, 1.0, 1.0], 0.01).unwrap();
         assert!(len * wid > 22.0, "{len} {wid}");
         assert!(plan.len() == 1 && (area(&plan[0]) - 18.0).abs() < 1.0 && plan[0].len() >= 6 && plan[0].len() <= 8, "{} {}", plan[0].len(), area(&plan[0]));
+    }
+
+    #[test]
+    fn cells_meeting_at_a_corner_still_make_a_clean_outline() {
+        // two blocks touching at one corner, the case that made Revit refuse the floor
+        let cells: std::collections::HashSet<(i64, i64)> = (0..10).flat_map(|i| (0..10).flat_map(move |j| [(i, j), (i + 10, j + 10)])).collect();
+        let rings = smooth(&cell_outline(&cells, 0.1), 0.1);
+        assert_eq!(rings.len(), 1);
+        assert!(clean_rings(&rings));
+        assert!(!clean_rings(&[vec![[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]]]));
     }
 
     #[test]

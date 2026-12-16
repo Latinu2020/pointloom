@@ -104,6 +104,19 @@ fn build_index(points: &mut [Pt], min: [f32; 3], max: [f32; 3]) -> Vec<Cell> {
 }
 
 impl Cloud {
+    /// A cloud of just these points, indexed (tests).
+    #[cfg(test)]
+    pub fn from_points(mut points: Vec<Pt>) -> Cloud {
+        let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &points {
+            for k in 0..3 {
+                (min[k], max[k]) = (min[k].min(p.pos[k]), max[k].max(p.pos[k]));
+            }
+        }
+        let cells = build_index(&mut points, min, max);
+        Cloud { total: points.len() as u64, points, cells, min, max, ..Default::default() }
+    }
+
     /// The points of every cell whose box `hit` accepts, as slices to go through in parallel. Without an index, all of
     /// them in pieces of 65 536.
     pub fn chunks(&self, hit: impl Fn(&[f32; 3], &[f32; 3]) -> bool) -> Vec<&[Pt]> {

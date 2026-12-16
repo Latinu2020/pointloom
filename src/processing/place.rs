@@ -6,6 +6,7 @@ use super::contour::Plane;
 use super::fit::{self, Member, Role};
 use nalgebra::Vector3;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Why nothing was placed.
@@ -272,18 +273,41 @@ pub fn steel(cloud: &Cloud, spec: &Spec, existing: &[Member], cancel: &AtomicBoo
 /// A slab for every floor point in `at` (one per detected floor), `thick` metres thick, skipping floors inside a slab
 /// already made or in `existing`.
 pub fn slabs(cloud: &Cloud, at: &[[f64; 3]], tol: f64, thick: f64, existing: &[Member], keep: &(dyn Fn(&[f32; 3]) -> bool + Sync), cancel: &AtomicBool) -> Vec<Member> {
+    // the biggest floor first, so a patch of it does not cut it up
+    let mut order: Vec<(f64, [f64; 3])> = at.iter().filter_map(|&p| slab(cloud, p, tol, thick, keep).map(|m| (m.length * m.item.sec.diag() * m.covered, p))).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // slabs never share a plan cell at levels closer than their thickness: their solids would overlap
+    let mut taken: Vec<(f64, HashSet<(i64, i64)>)> = existing.iter().filter(|m| m.role == Role::Slab).map(|m| plan_cells(m)).collect();
     let mut found: Vec<Member> = Vec::new();
-    for &p in at {
+    for (_, p) in order {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // a floor already covered: inside the outline of a slab at the same level
-        let covered = found.iter().chain(existing).filter(|m| m.role == Role::Slab).any(|m| fit::slab_contains(m, p));
-        if !covered {
-            found.extend(slab(cloud, p, tol, thick, keep));
+        let free = |q: &[f32; 3]| keep(q) && !taken.iter().any(|(top, cells)| (q[2] as f64 - top).abs() < thick && cells.contains(&cell_of([q[0] as f64, q[1] as f64])));
+        if !free(&p.map(|c| c as f32)) {
+            continue;
         }
+        // a sliver left between floors already made is not a floor of its own
+        let Some(m) = slab(cloud, p, tol, thick, &free).filter(|m| plan_cells(m).1.len() >= 100) else { continue };
+        taken.push(plan_cells(&m));
+        found.push(m);
     }
     found
+}
+
+/// The 10 cm cell of a plan point (the grid `fit::slab` works on).
+fn cell_of(p: [f64; 2]) -> (i64, i64) {
+    ((p[0] / 0.1).floor() as i64, (p[1] / 0.1).floor() as i64)
+}
+
+/// A slab's top and the cells its outline covers, one cell wider all round (the outline is simplified by about that).
+fn plan_cells(m: &Member) -> (f64, HashSet<(i64, i64)>) {
+    let Section::Rect { w, h } = m.item.sec else { return (0.0, Default::default()) };
+    let top = m.start[2] + h / 2.0;
+    let r = m.length + w;
+    let (lo, hi) = (cell_of([m.start[0] - r, m.start[1] - r]), cell_of([m.start[0] + r, m.start[1] + r]));
+    let inside: Vec<(i64, i64)> = (lo.0..=hi.0).flat_map(|i| (lo.1..=hi.1).map(move |j| (i, j))).filter(|c| fit::slab_over(m, [(c.0 as f64 + 0.5) * 0.1, (c.1 as f64 + 0.5) * 0.1, top], 1.0)).collect();
+    (top, inside.iter().flat_map(|&(i, j)| (-1..=1).flat_map(move |a| (-1..=1).map(move |b| (i + a, j + b)))).collect())
 }
 
 #[cfg(test)]
@@ -334,6 +358,34 @@ mod tests {
     fn member(family: Family, role: Role, name: &str, start: [f64; 3], axis: [f64; 3], length: f64) -> Member {
         let item = family.items().into_iter().find(|i| i.name == name).unwrap();
         Member { role, item, start, axis, xdir: [0.0, 0.0, 1.0], length, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None }
+    }
+
+    #[test]
+    fn a_floor_scanned_in_two_layers_is_one_slab() {
+        // 6 x 4 m: one half at z 0, the other 4 cm higher, overlapping in the middle metre
+        let mut points = Vec::new();
+        for i in 0..300 {
+            for j in 0..200 {
+                let (x, y) = (i as f32 * 0.02, j as f32 * 0.02);
+                if x < 3.5 {
+                    points.push(crate::processing::cloud::Pt { pos: [x, y, 0.0], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] });
+                }
+                if x > 2.5 {
+                    points.push(crate::processing::cloud::Pt { pos: [x, y, 0.04], rgb: [0; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] });
+                }
+            }
+        }
+        let cloud = Cloud::from_points(points);
+        let made = slabs(&cloud, &[[1.0, 2.0, 0.0], [5.0, 2.0, 0.04]], 0.01, 0.2, &[], &|_| true, &AtomicBool::new(false));
+        let cells: Vec<HashSet<(i64, i64)>> = made.iter().map(|m| plan_cells(m).1).collect();
+        assert!(!made.is_empty());
+        // whatever is made, the outlines do not lie on one another
+        for i in 0..made.len() {
+            for j in 0..i {
+                let shared = cells[i].intersection(&cells[j]).count();
+                assert!(shared * 10 < cells[i].len().min(cells[j].len()), "{shared}");
+            }
+        }
     }
 
     #[test]
