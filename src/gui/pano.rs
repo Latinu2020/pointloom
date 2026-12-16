@@ -33,8 +33,25 @@ pub enum Stereo {
     SideBySide,
 }
 
+/// What a click in the panorama does.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub enum Tool {
+    #[default]
+    Look,
+    /// two clicks: the distance between the points they hit
+    Measure,
+    /// a click: the element chosen in the catalogue goes on the point it hits
+    Place,
+}
+
 #[derive(Default)]
 pub struct Pano {
+    pub tool: Tool,
+    /// points measured, in survey coordinates
+    marks: Vec<[f64; 3]>,
+    /// station `at`: its position and the full distance files of its faces, as stored
+    pos: [f64; 3],
+    full: Vec<Vec<f32>>,
     stations: Vec<PathBuf>,
     at: usize,
     /// loaded faces of station `at`
@@ -121,6 +138,21 @@ pub fn export_ply(stations: &[PathBuf], out: &Path) -> Result<usize, String> {
     Ok(points)
 }
 
+/// The face, row and column of the cube picture that the ray `dir` passes through, on faces of `side` pixels.
+fn cube_pixel(dir: [f32; 3], side: usize) -> Option<(usize, usize, usize, usize)> {
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let face = (0..6).max_by(|&a, &b| dot(dir, CUBE[a][0]).total_cmp(&dot(dir, CUBE[b][0])))?;
+    let [c, u, v] = CUBE[face];
+    let k = dot(dir, c);
+    if side == 0 || k <= 0.0 {
+        return None;
+    }
+    let p = dir.map(|a| a / k);
+    let (s, t) = ((dot(p, u) + 1.0) / 2.0, (1.0 - dot(p, v)) / 2.0);
+    let at = |x: f32| ((x * side as f32) as usize).min(side - 1);
+    Some((face, at(t), at(s), side))
+}
+
 /// The station folders of the project `scan` belongs to (`<project>/Index/Grid.pts` has `<project>/pano/panos/<n>`).
 fn stations(scan: &Path) -> Vec<PathBuf> {
     let Some(panos) = scan.parent().and_then(Path::parent).map(|p| p.join("pano").join("panos")) else { return Vec::new() };
@@ -160,6 +192,15 @@ impl Pano {
             let size = [img.width() as usize, img.height() as usize];
             self.faces.push(ctx.load_texture(format!("pano_{f}"), egui::ColorImage::from_rgb(size, &img), egui::TextureOptions::LINEAR));
         }
+        let pos = std::fs::read(self.stations[self.at].join("pos")).unwrap_or_default();
+        if pos.len() == 24 {
+            self.pos = std::array::from_fn(|k| f64::from_le_bytes(std::array::from_fn(|b| pos[k * 8 + b])));
+        }
+        self.full = FACES
+            .iter()
+            .map(|f| std::fs::read(self.stations[self.at].join(format!("pano_{f}.dist"))).unwrap_or_default().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+            .collect();
+        self.marks.clear();
         self.depth = FACES.iter().enumerate().filter_map(|(k, f)| depths(&self.stations[self.at].join(format!("pano_{f}.dist")), k)).collect();
         if self.depth.len() != FACES.len() {
             self.depth.clear();
@@ -236,8 +277,25 @@ impl Pano {
         }
     }
 
-    /// The panorama over the whole of `ui`, with the buttons for the positions. An error message when it cannot be read.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Result<(), String> {
+    /// The scan point (survey coordinates) the ray `dir` from the station hits, from the distance files; a pixel that
+    /// saw nothing borrows from the nearest one within a few pixels.
+    fn hit(&self, dir: [f32; 3]) -> Option<[f64; 3]> {
+        let (face, row, col, side) = cube_pixel(dir, self.full.first().map_or(0, |f| (f.len() as f64).sqrt() as usize))?;
+        let depth = &self.full[face];
+        let d = (0..=4i64)
+            .flat_map(|r| (-r..=r).flat_map(move |a| (-r..=r).map(move |b| (a, b))))
+            .filter_map(|(a, b)| {
+                let (rr, cc) = (row as i64 + a, col as i64 + b);
+                (rr >= 0 && cc >= 0 && (rr as usize) < side && (cc as usize) < side).then(|| depth.get(stored(face, side, rr as usize, cc as usize))).flatten()
+            })
+            .find(|d| **d > 0.0 && d.is_finite())?;
+        let len = dir.iter().map(|a| a * a).sum::<f32>().sqrt();
+        Some(std::array::from_fn(|k| self.pos[k] + (dir[k] / len * d) as f64))
+    }
+
+    /// The panorama over the whole of `ui`, with the buttons for the positions. An error message when it cannot be read;
+    /// the point clicked with the Place tool, to put an element on.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Result<Option<[f64; 3]>, String> {
         if self.faces.is_empty() {
             self.load(ui.ctx()).inspect_err(|_| self.open = false)?;
         }
@@ -251,7 +309,26 @@ impl Pano {
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::BLACK);
-        match self.stereo {
+        // a click picks a point only in the plain view, where the screen is the scanner's own sight
+        let stereo = if self.tool == Tool::Look { self.stereo } else { Stereo::Off };
+        let ((sy, cy), (sp, cp)) = (self.yaw.sin_cos(), self.pitch.sin_cos());
+        let (ahead, right, up) = ([cp * sy, cp * cy, sp], [cy, -sy, 0.0], [-sp * sy, -sp * cy, cp]);
+        let mut placed = None;
+        if let (true, Some(at)) = (self.tool != Tool::Look && r.clicked(), r.interact_pointer_pos()) {
+            let o = (at - rect.center()) / focal;
+            let dir = [0, 1, 2].map(|k| ahead[k] + right[k] * o.x - up[k] * o.y);
+            match (self.tool, self.hit(dir)) {
+                (_, None) => {}
+                (Tool::Measure, Some(p)) => {
+                    if self.marks.len() >= 2 {
+                        self.marks.clear();
+                    }
+                    self.marks.push(p);
+                }
+                (_, Some(p)) => placed = Some(p),
+            }
+        }
+        match stereo {
             Stereo::Off => self.draw(&painter, rect, focal, 0.0, Color32::WHITE),
             Stereo::Anaglyph => {
                 // red for the left eye, then green and blue for the right one, added on top
@@ -265,6 +342,35 @@ impl Pano {
                     self.draw(&ui.painter_at(r), r, focal / 2.0, eye, Color32::WHITE);
                 }
             }
+        }
+        // the measured points and the line between them
+        let screen = |p: [f64; 3]| {
+            let v = [0, 1, 2].map(|k| (p[k] - self.pos[k]) as f32);
+            let z = v[0] * ahead[0] + v[1] * ahead[1] + v[2] * ahead[2];
+            (z > 0.1).then(|| rect.center() + vec2(v[0] * right[0] + v[1] * right[1] + v[2] * right[2], -(v[0] * up[0] + v[1] * up[1] + v[2] * up[2])) * focal / z)
+        };
+        let marks: Vec<_> = self.marks.iter().filter_map(|&p| screen(p)).collect();
+        let ink = Color32::from_rgb(255, 210, 60);
+        if let [a, b] = marks[..] {
+            painter.line_segment([a, b], egui::Stroke::new(2.5_f32, ink));
+            let (p, q) = (self.marks[0], self.marks[1]);
+            let d = (0..3).map(|k| (q[k] - p[k]).powi(2)).sum::<f64>().sqrt();
+            let text = format!("{d:.3} m   ΔZ {:.3} m", q[2] - p[2]);
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(15.0), Color32::WHITE);
+            let back = Rect::from_center_size(a + (b - a) / 2.0 - vec2(0.0, 22.0), galley.size() + vec2(14.0, 8.0));
+            painter.rect_filled(back, 5.0, Color32::from_black_alpha(200));
+            painter.galley(back.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        }
+        for m in marks {
+            painter.circle(m, 5.0, ink, egui::Stroke::new(1.5_f32, Color32::BLACK));
+        }
+        if self.tool != Tool::Look {
+            let hint = if self.tool == Tool::Measure { tr!("Clic pe două puncte: distanța între ele", "Click two points: the distance between them") } else { tr!("Clic pe un element: se pune cel ales în catalog", "Click an element: the one chosen in the catalogue goes there") };
+            let galley = painter.layout_no_wrap(hint.to_string(), egui::FontId::proportional(13.0), Color32::WHITE);
+            let back = Rect::from_min_size(pos2(rect.left() + 12.0, rect.bottom() - 40.0), galley.size() + vec2(16.0, 10.0));
+            painter.rect_filled(back, 5.0, Color32::from_black_alpha(190));
+            painter.galley(back.min + vec2(8.0, 5.0), galley, Color32::WHITE);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let mut go = None;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(rect.width() - 24.0, 30.0))), |ui| {
@@ -283,13 +389,24 @@ impl Pano {
             self.at = i;
             self.faces.clear();
         }
-        Ok(())
+        Ok(placed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ray_lands_on_the_pixel_it_was_drawn_from() {
+        for (face, [c, u, v]) in CUBE.into_iter().enumerate() {
+            for (row, col) in [(0, 0), (3, 7), (9, 2)] {
+                let (s, t) = ((col as f32 + 0.5) / 10.0, (row as f32 + 0.5) / 10.0);
+                let dir = [0, 1, 2].map(|k| c[k] + u[k] * (2.0 * s - 1.0) + v[k] * (1.0 - 2.0 * t));
+                assert_eq!(cube_pixel(dir, 10), Some((face, row, col, 10)));
+            }
+        }
+    }
 
     #[test]
     fn each_face_has_its_own_storage_order() {

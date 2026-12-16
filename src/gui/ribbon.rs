@@ -316,6 +316,19 @@ impl App {
                 self.pano.open = !open;
             }
         });
+        group(ui, p, tr!("Clic", "Click"), |ui| {
+            use super::super::pano::Tool;
+            for (tool, glyph, name, tip) in [
+                (Tool::Look, icon::HAND, tr!("Privește", "Look"), tr!("Trage ca să privești în jur", "Drag to look around")),
+                (Tool::Measure, icon::RULER, tr!("Măsoară", "Measure"), tr!("Distanța dintre două puncte, din adâncimile scannerului", "The distance between two points, from the scanner's depths")),
+                (Tool::Place, icon::CURSOR_CLICK, tr!("Plasează", "Place"), tr!("Pune elementul ales în catalog pe punctul pe care dai clic", "Puts the element chosen in the catalogue on the point you click")),
+            ] {
+                if big(ui, p, glyph, name, tip, tool == Tool::Look || self.pano.has_depth(), self.pano.tool == tool) {
+                    self.pano.tool = tool;
+                    self.pano.open = true;
+                }
+            }
+        });
         group(ui, p, tr!("Puncte", "Points"), |ui| {
             let ready = self.job.is_none() && self.pano.has_depth();
             if big(ui, p, icon::EXPORT, "PLY", tr!("Norul de puncte colorat din adâncimile panoramelor", "A coloured point cloud from the panoramas' depths"), ready, false) {

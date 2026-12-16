@@ -13,7 +13,7 @@
 
 </div>
 
-Pointloom is a native desktop app and command line tool for working with laser-scan point clouds (**LAS, LAZ, E57, RCS, PTS, XYZ, PTX, PLY**, also the binary `Index/Grid.pts` of an InfiPoints project, whose panoramas can be looked around in, also in stereo: red-cyan or side by side, and exported as a coloured PLY cloud; [third-party code](THIRD_PARTY.md)). It reconstructs a clean surface, recognises walls, floors and pipes, and cuts verified plan, façade and terrain contours, ready for **DXF** export to AutoCAD or Revit. The interface comes in **English and Romanian** (EN / RO button at the top).
+Pointloom is a native desktop app and command line tool for working with laser-scan point clouds (**LAS, LAZ, E57, RCS, PTS, XYZ, PTX, PLY**, also the binary `Index/Grid.pts` of an InfiPoints project, whose panoramas can be looked around in, also in stereo: red-cyan or side by side, measured in, used to place elements, and exported as a coloured PLY cloud; [third-party code](THIRD_PARTY.md)). It reconstructs a clean surface, recognises walls, floors and pipes, and cuts verified plan, façade and terrain contours, ready for **DXF** export to AutoCAD or Revit. The interface comes in **English and Romanian** (EN / RO button at the top).
 
 ## Download
 

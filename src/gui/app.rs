@@ -1088,8 +1088,17 @@ impl App {
         let p = self.pal();
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             if self.pano.open && self.cloud.is_some() {
-                if let Err(e) = self.pano.show(ui) {
-                    self.message = e;
+                match self.pano.show(ui) {
+                    Err(e) => self.message = e,
+                    // an element on the point clicked in the panorama, as a click on the scan would
+                    Ok(Some(at)) => {
+                        if let Some(c) = self.cloud.clone() {
+                            self.model.place(&c, [0, 1, 2].map(|k| (at[k] - c.origin[k]) as f32));
+                            self.message = self.model.said().to_string();
+                            self.modelling = true;
+                        }
+                    }
+                    Ok(None) => {}
                 }
                 return;
             }

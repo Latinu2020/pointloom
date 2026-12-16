@@ -4,8 +4,6 @@ Ideas in rough order of priority. Nothing here is promised for a date.
 
 ## Next
 
-- Door and window openings in walls.
-- Measure and place elements from inside a panorama.
 
 ## Later
 
