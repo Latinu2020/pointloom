@@ -152,7 +152,9 @@ pub fn refit_pipe(cloud: &Cloud, m: &mut Member, tol: f64, keep: &(dyn Fn(&[f32;
             let x = d.cross(&if d.z.abs() < 0.9 { Vector3::z() } else { Vector3::x() }).normalize();
             radii.sort_by(f64::total_cmp);
             let dia = 2.0 * radii[radii.len() / 2];
-            new.item = nearest_pipe(dia).unwrap_or(Item { name: format!("D{:.0}", dia * 1000.0), sec: Section::Circle { d: dia } });
+            // the DN name stays (Revit's nominal size), the diameter drawn is the one measured
+            let name = nearest_pipe(dia).map_or_else(|| format!("D{:.0}", dia * 1000.0), |i| i.name);
+            new.item = Item { name, sec: Section::Circle { d: dia } };
             (new.start, new.axis, new.xdir, new.length) = (start.into(), d.into(), x.into(), (end - start).norm());
         }
     }
@@ -496,6 +498,7 @@ mod tests {
         let mut m = member(Family::Pipe, Role::Pipe, "DN200", [0.0, 0.02, 0.0], [1.0, 0.0, 0.0], 3.0);
         refit_pipe(&cloud, &mut m, 0.01, &|_| true);
         assert!(m.start[1].abs() < 0.004 && m.start[2].abs() < 0.004, "{:?}", m.start);
+        assert!(m.item.name == "DN200" && (m.item.sec.diag() - 2.0 * r).abs() < 0.002, "{} {}", m.item.name, m.item.sec.diag());
         assert!(m.rms < 0.004 && m.covered > 0.4 && m.covered < 0.65, "{} {}", m.rms, m.covered);
     }
 
