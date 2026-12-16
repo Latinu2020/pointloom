@@ -31,7 +31,8 @@ jobs:
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
           Copy-Item target/release/pointloom.exe, scripts/pointloom_to_revit.py .
-          Compress-Archive -Path pointloom.exe, pointloom_to_revit.py -DestinationPath "Pointloom-$v-windows-x64.zip"
+          Copy-Item -Recurse revit/Pointloom.extension .
+          Compress-Archive -Path pointloom.exe, pointloom_to_revit.py, Pointloom.extension -DestinationPath "Pointloom-$v-windows-x64.zip"
       - name: Publish
         shell: pwsh
         env:

@@ -1,0 +1,4 @@
+title: Pointloom
+tooltip: Opens Pointloom for this project. Open the scan, model pipes, steel, walls and slabs, press Send to Revit, then press Import.
+author: Pointloom
+context: doc-project

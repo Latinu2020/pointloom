@@ -47,6 +47,8 @@ struct Job {
 
 pub struct App {
     files: Vec<PathBuf>,
+    /// started by the Pointloom button in Revit: "Send to Revit" writes this file, its Import button reads it
+    revit_link: Option<PathBuf>,
     cloud: Option<Arc<Cloud>>,
     mesh: Option<Arc<Mesh>>,
     /// cell (m) and time (s) of the last reconstruction
@@ -104,10 +106,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, revit_link: Option<PathBuf>) -> Self {
         theme::fonts(&cc.egui_ctx);
         let mut app = App {
             files: Vec::new(),
+            revit_link,
             cloud: None,
             mesh: None,
             info: (0.0, 0.0),
@@ -733,6 +736,17 @@ impl App {
                         }
                     });
                 });
+                if let Some(link) = self.revit_link.clone() {
+                    let ready = !self.model.members.is_empty() && self.job.is_none();
+                    let b = egui::Button::new(RichText::new(tr!(format!("{}  Trimite în Revit", icon::PAPER_PLANE_TILT), format!("{}  Send to Revit", icon::PAPER_PLANE_TILT))).color(if ready { p.on_accent } else { p.dim })).fill(if ready { p.accent } else { p.field });
+                    let tip = tr!("Pregătește elementele modelate pentru Revit. Apoi, în Revit: Pointloom › Importă.", "Gets the modelled elements ready for Revit. Then, in Revit: Pointloom › Import.");
+                    if ui.add_enabled(ready, b).on_hover_text(tip).on_disabled_hover_text(tr!("Modelează întâi elemente (fila Modelare).", "Model some elements first (Modelling tab).")).clicked() {
+                        self.message = match self.revit_files(&link) {
+                            Ok(_) => tr!(format!("Trimis în Revit: {} elemente. În Revit apasă Pointloom › Importă.", self.model.members.len()), format!("Sent to Revit: {} elements. In Revit press Pointloom › Import.", self.model.members.len())),
+                            Err(e) => e,
+                        };
+                    }
+                }
                 ui.add_space(10.0);
                 // Model 3D, Contours, Modelling: the last two share the plan view
                 for (tab, name) in [(0, "Model 3D"), (1, tr!("Contururi", "Contours")), (2, tr!("Modelare", "Modelling"))] {

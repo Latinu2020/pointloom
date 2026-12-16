@@ -15,21 +15,40 @@
 #          a project with coordinates acquired (Manage > Coordinates), and a project north that is not rotated.
 #   IN[2]  optional pipe type name        IN[3] optional piping system type name        IN[4] optional level name
 # OUTPUT: OUT = a short report: what was created, and what could not be (with the reason).
+# Also run by the Pointloom button in Revit (pyRevit): it gives `doc` and IN itself.
 import clr
-clr.AddReference('RevitServices')
-from RevitServices.Persistence import DocumentManager
-from RevitServices.Transactions import TransactionManager
 clr.AddReference('RevitAPI')
-from Autodesk.Revit.DB import *
+# named one by one: pythonnet's "import *" misses the types not touched yet
+from Autodesk.Revit.DB import (BuiltInCategory, BuiltInParameter, CurveLoop, ElementTransformUtils, FamilySymbol,
+                               FilteredElementCollector, Floor, FloorType, Level, Line, RoutingPreferenceRuleGroupType,
+                               StorageType, Wall, WallType, XYZ)
+from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Plumbing import Pipe, PipeType, PipingSystemType
 from Autodesk.Revit.DB.Structure import StructuralType
 from System.Collections.Generic import List
-clr.AddReference('RevitAPIUI')
-from Autodesk.Revit.UI import *
 import math, io
 
-doc = DocumentManager.Instance.CurrentDBDocument
-uidoc = DocumentManager.Instance.CurrentUIApplication.ActiveUIDocument
+if "doc" in globals():
+    class _Transactions(object):
+        # the same three calls as Dynamo's TransactionManager, on one plain transaction
+        t = None
+        def EnsureInTransaction(self, d):
+            self.t = DB.Transaction(d, "Pointloom")
+            self.t.Start()
+        def TransactionTaskDone(self):
+            self.t.Commit()
+            self.t = None
+        def ForceCloseTransaction(self):
+            if self.t is not None and self.t.HasStarted():
+                self.t.RollBack()
+            self.t = None
+    class TransactionManager(object):
+        Instance = _Transactions()
+else:
+    clr.AddReference('RevitServices')
+    from RevitServices.Persistence import DocumentManager
+    from RevitServices.Transactions import TransactionManager
+    doc = DocumentManager.Instance.CurrentDBDocument
 
 FEET = 1.0 / 0.3048   # Revit stores lengths in feet; the file is in metres
 

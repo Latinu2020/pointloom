@@ -14,6 +14,7 @@ fn usage() -> &'static str {
         "Pointloom - scanări LAS / LAZ / E57 -> mesh, obiecte, contururi
 
   pointloom.exe [fișiere ...]                   deschide interfața
+  pointloom.exe --revit <fișier.revit.txt>      pornit de butonul Pointloom din Revit: „Trimite în Revit” scrie acolo
   pointloom.exe mesh <fișiere ...> -o <ieșire.obj|ply|stl> [opțiuni]
   pointloom.exe detect <fișiere ...> -o <ieșire.dxf|ifc>   pereți, planșee, uși, mobilier, țevi ca desen DXF sau model IFC
 
@@ -24,6 +25,7 @@ fn usage() -> &'static str {
         "Pointloom - LAS / LAZ / E57 scans -> meshes, objects, contours
 
   pointloom.exe [files ...]                     open the interface
+  pointloom.exe --revit <file.revit.txt>        started by the Pointloom button in Revit: 'Send to Revit' writes there
   pointloom.exe mesh <files ...> -o <output.obj|ply|stl> [options]
   pointloom.exe detect <files ...> -o <output.dxf|ifc>  walls, floors, doors, furniture, pipes as a DXF drawing or an IFC model
 
@@ -131,12 +133,15 @@ fn main() {
         Some("-h" | "--help") => return println!("{}", usage()),
         _ => {}
     }
+    let mut args = args;
+    // started by the Pointloom button in Revit: the file its Import button reads
+    let revit = args.iter().position(|a| a == "--revit").filter(|i| i + 1 < args.len()).map(|i| PathBuf::from(args.drain(i..i + 2).nth(1).unwrap_or_default()));
     let files = args.into_iter().map(PathBuf::from).collect();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_title("Pointloom").with_inner_size([1440.0, 900.0]).with_min_inner_size([980.0, 620.0]),
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("Pointloom", options, Box::new(|cc| Ok(Box::new(gui::App::new(cc, files))))) {
+    if let Err(e) = eframe::run_native("Pointloom", options, Box::new(|cc| Ok(Box::new(gui::App::new(cc, files, revit))))) {
         rfd::MessageDialog::new().set_title("Pointloom").set_description(tr!(format!("Fereastra nu a putut porni: {e}"), format!("The window could not start: {e}"))).show();
     }
 }

@@ -1,0 +1,6 @@
+title: Import
+tooltip: Builds what Pointloom sent (Send to Revit) as native pipes, fittings, beams, columns, walls and slabs. One undo step. A second import replaces the first one, or is added beside it, as you choose.
+author: Pointloom
+context: doc-project
+engine:
+  clean: true

@@ -50,6 +50,17 @@ Left mouse rotates, right mouse pans, the wheel zooms, double-click fits everyth
 
 ## Revit
 
+### Pointloom button in Revit (pyRevit)
+
+With [pyRevit](https://github.com/pyrevitlabs/pyRevit) installed, Revit gets a **Pointloom** tab with two buttons:
+
+1. **Pointloom** opens the app for the open project. Open the scan, model the elements, then press **Send to Revit** in the top bar.
+2. **Import** builds what was sent as native pipes, elbows, tees, beams, columns, walls and slabs, in one undo step, and selects them. A second import asks whether to replace the elements of the first one or to add the new ones beside them, so nothing is doubled by mistake. When the project has shared coordinates it also asks where to place them.
+
+Install: unzip the release to a folder (for example `C:\Tools\Pointloom`), then in a terminal run `pyrevit extensions paths add C:\Tools\Pointloom` and reload pyRevit. The button finds `pointloom.exe` beside the extension; if it can't, it asks once. Import runs on pyRevit's CPython 3 engine.
+
+### Dynamo graph
+
 **Modelling > Export > Revit** writes three files side by side: the data file (`*.revit.txt`), `pointloom_to_revit.py` and `pointloom_to_revit.dyn`. In Revit open **Manage > Dynamo**, open the `.dyn`, pick the data file with **Browse** and press Run. The report in the Watch node lists what was created and what was not, and why.
 
 - The project needs a pipe type, a piping system type and a level (start from a Mechanical or Plumbing template).
