@@ -919,7 +919,7 @@ impl Modeller {
                 };
                 ui.painter().circle_filled(rect.left_center() + vec2(10.0, 0.0), 4.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
                 ui.painter().text(rect.left_top() + vec2(22.0, 3.0), Align2::LEFT_TOP, &m.item.name, bold(13.0), ink);
-                ui.painter().text(rect.left_bottom() + vec2(22.0, -3.0), Align2::LEFT_BOTTOM, format!("{:.2} m  ·  ±{:.1} mm  ·  {:.0} %", m.length, m.rms * 1000.0, m.covered * 100.0), FontId::proportional(11.5), if on { p.on_accent } else if m.covered < 0.25 { p.bad } else { p.dim });
+                ui.painter().text(rect.left_bottom() + vec2(22.0, -3.0), Align2::LEFT_BOTTOM, format!("{:.2} m  ·  ±{:.1} mm  ·  {:.0} %", m.length, m.rms * 1000.0, m.covered * 100.0), FontId::proportional(11.5), if on { p.on_accent } else if m.role == Role::Pipe && m.covered < 0.25 { p.bad } else { p.dim });
                 let bin = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(24.0, 24.0));
                 let b = ui.interact(bin, ui.id().with(("drop", i)), Sense::click()).on_hover_text(tr!("Șterge", "Delete"));
                 ui.painter().text(bin.center(), Align2::CENTER_CENTER, icon::TRASH, FontId::proportional(15.0), if b.hovered() { p.bad } else { ink });

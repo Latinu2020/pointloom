@@ -159,6 +159,12 @@ pub fn refit_pipe(cloud: &Cloud, m: &mut Member, tol: f64, keep: &(dyn Fn(&[f32;
     let after = pipe_quality(cloud, &new, tol, keep);
     // better: the points lie closer to it, and about as much of the circumference is still seen
     let better = after.0 < before.0 && after.1 >= before.1 - 0.08;
+    if std::env::var_os("POINTLOOM_REFIT_LOG").is_some() {
+        let mut r = radii.clone();
+        r.sort_by(f64::total_cmp);
+        let measured = r.get(r.len() / 2).map_or(f64::NAN, |r| 2000.0 * r);
+        eprintln!("refit {} : measured diameter {measured:.0} mm, catalogue {:.0} mm, moved {:.0} mm", m.item.name, 1000.0 * new.item.sec.diag(), 1000.0 * (Vector3::from(new.start) - Vector3::from(m.start)).norm());
+    }
     let (rms, covered) = if better { *m = new; after } else { before };
     (m.rms, m.covered) = (rms, covered);
 }
