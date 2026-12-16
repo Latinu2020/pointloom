@@ -293,10 +293,10 @@ impl App {
             }
         });
         group(ui, p, "BIM / CAD", |ui| {
-            if big(ui, p, icon::BUILDINGS, "IFC", tr!("Model BIM (Revit, ArchiCAD)", "BIM model (Revit, ArchiCAD)"), idle && (made || self.detection.is_some()), false) {
+            if big(ui, p, icon::BUILDINGS, "IFC", tr!("Elementele modelate și obiectele detectate (Revit, ArchiCAD)", "The modelled elements and the detected objects (Revit, ArchiCAD)"), idle && (made || self.detection.is_some()), false) {
                 self.save_ifc();
             }
-            if big(ui, p, icon::RULER, "DXF", tr!("Pereți, planșee, țevi (după detecție)", "Walls, floors, pipes (after detection)"), idle && self.detection.is_some(), false) {
+            if big(ui, p, icon::RULER, "DXF", tr!("Elementele modelate și obiectele detectate, pe straturi", "The modelled elements and the detected objects, on layers"), idle && (made || self.detection.is_some()), false) {
                 self.save_dxf();
             }
         });

@@ -519,6 +519,14 @@ impl App {
                 if let (Ok(out), Some(text)) = (std::env::var("POINTLOOM_REPORT"), self.loa_report()) {
                     let _ = std::fs::write(out, text);
                 }
+                // tests: POINTLOOM_EXPORT=<stem> writes <stem>.dxf and <stem>.ifc of everything
+                if let (Ok(stem), Some(c)) = (std::env::var("POINTLOOM_EXPORT"), &self.cloud) {
+                    let objects = self.detected_for_export();
+                    let all: Vec<_> = objects.iter().collect();
+                    let a = dxf::write(&all, &self.model.triangles(), c.origin, Path::new(&format!("{stem}.dxf")));
+                    let b = ifc::write(&all, &self.model.members, &self.model.fittings, c.origin, Path::new(&format!("{stem}.ifc")));
+                    eprintln!("export {:?} {:?} detected {}", a.err(), b.err(), objects.len());
+                }
                 if std::env::var_os("POINTLOOM_MAP").is_some() {
                     self.show_map(true);
                 }
@@ -607,21 +615,45 @@ impl App {
         self.run(move |cancel, say| Ok(Done::Found(detect(&cloud, q, cancel, say)?)));
     }
 
+    /// The detected objects to export with the modelled elements, in the scan's coordinates: of the kinds ticked, less
+    /// those already modelled (a modelled pipe, wall or slab stands for the detected one).
+    fn detected_for_export(&self) -> Vec<crate::processing::detect::Object> {
+        use crate::processing::detect::Shape;
+        use crate::processing::fit::Role;
+        let (Some(d), Some(c)) = (&self.detection, &self.cloud) else { return Vec::new() };
+        let shift = [0, 1, 2].map(|k| (d.origin[k] - c.origin[k]) as f32);
+        let move_ = |p: [f32; 3]| [0, 1, 2].map(|k| p[k] + shift[k]);
+        let has = |r: Role| self.model.members.iter().any(|m| m.role == r);
+        let done = |k: Kind| matches!((k, has(Role::Pipe), has(Role::Wall), has(Role::Slab)), (Kind::Pipe, true, _, _) | (Kind::Wall, _, true, _) | (Kind::Floor, _, _, true));
+        d.objects
+            .iter()
+            .filter(|o| self.export_kinds[o.kind as usize] && !done(o.kind))
+            .map(|o| {
+                let mut o = o.clone();
+                o.shape = match o.shape {
+                    Shape::Plane { corners } => Shape::Plane { corners: corners.map(move_) },
+                    Shape::Pipe { a, b, r } => Shape::Pipe { a: move_(a), b: move_(b), r },
+                };
+                o
+            })
+            .collect()
+    }
+
     fn save_dxf(&mut self) {
-        let Some(d) = &self.detection else { return };
-        let objects: Vec<_> = d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned().collect();
-        let origin = d.origin;
+        let Some(origin) = self.cloud.as_ref().map(|c| c.origin) else { return };
+        let objects = self.detected_for_export();
+        let model = self.model.triangles();
         let name = self.files.first().and_then(|f| f.file_stem()).map_or("obiecte".into(), |s| s.to_string_lossy().into_owned());
         if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).set_file_name(format!("{name}.dxf")).save_file() {
             self.run(move |_, say| {
                 say(0.5, tr!("Scriu desenul", "Writing the drawing"));
-                dxf::write(&objects.iter().collect::<Vec<_>>(), origin, &p)?;
+                dxf::write(&objects.iter().collect::<Vec<_>>(), &model, origin, &p)?;
                 Ok(Done::Saved(p))
             });
         }
     }
 
-    /// The IFC model: from the Modelling tab only the elements placed there, elsewhere the detected objects too.
+    /// The project file of the elements modelled.
     fn project(&self, origin: [f64; 3]) -> String {
         let p = crate::processing::project::Project { files: self.files.clone(), members: self.model.members.clone(), fittings: self.model.fittings.clone() };
         crate::processing::project::save(&p, origin)
@@ -709,9 +741,9 @@ impl App {
 
     fn save_ifc(&mut self) {
         let Some(origin) = self.cloud.as_ref().map(|c| c.origin) else { return };
-        let objects: Vec<_> = self.detection.iter().filter(|_| !self.modelling).flat_map(|d| d.objects.iter().filter(|o| self.export_kinds[o.kind as usize]).cloned()).collect();
+        let objects = self.detected_for_export();
         let members = self.model.members.clone();
-        let fittings = if self.modelling { self.model.fittings.clone() } else { Vec::new() };
+        let fittings = self.model.fittings.clone();
         let name = self.files.first().and_then(|f| f.file_stem()).map_or("model".into(), |s| s.to_string_lossy().into_owned());
         if let Some(p) = rfd::FileDialog::new().add_filter("IFC", &["ifc"]).set_file_name(format!("{name}.ifc")).save_file() {
             self.run(move |_, say| {

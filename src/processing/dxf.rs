@@ -21,7 +21,10 @@ pub fn layer(k: Kind) -> (&'static str, u8) {
 
 const SIDES: usize = 16;
 
-const LINE_LAYERS: [(&str, u8); 5] = [("CONTOUR_PLAN", 2), ("CONTOUR_FACADE", 4), ("CONTOURS", 3), ("CONTOURS_INDEX", 30), ("PIPE_AXES", 2)];
+/// Layers of the modelled elements, after those of the detected objects.
+pub const MODEL_LAYERS: [(&str, u8); 4] = [("MODEL_PIPES", 150), ("MODEL_STEEL", 1), ("MODEL_WALLS", 9), ("MODEL_SLABS", 42)];
+
+const LINE_LAYERS: [(&str, u8); 9] = [("CONTOUR_PLAN", 2), ("CONTOUR_FACADE", 4), ("CONTOURS", 3), ("CONTOURS_INDEX", 30), ("MODEL_PIPES", 150), ("MODEL_STEEL", 1), ("MODEL_WALLS", 9), ("MODEL_SLABS", 42), ("PIPE_AXES", 2)];
 
 /// Everything up to the entities: the layers.
 fn header(d: &mut String) {
@@ -55,10 +58,15 @@ pub fn write_polylines(polys: &[Poly], path: &Path) -> Result<()> {
     std::fs::write(path, d).with_context(|| format!("Nu pot scrie {}", path.display()))
 }
 
-/// `origin` is added to every coordinate, so the drawing keeps the survey position of the scan.
-pub fn write(objects: &[&Object], origin: [f64; 3], path: &Path) -> Result<()> {
+/// `origin` is added to every coordinate, so the drawing keeps the survey position of the scan. `model` holds the
+/// modelled elements as triangles (local coordinates), each on its layer.
+pub fn write(objects: &[&Object], model: &[(&str, [[f64; 3]; 3])], origin: [f64; 3], path: &Path) -> Result<()> {
     let mut d = String::new();
     header(&mut d);
+    for (layer, t) in model {
+        let w = |p: [f64; 3]| [0, 1, 2].map(|k| p[k] + origin[k]);
+        face(&mut d, layer, [w(t[0]), w(t[1]), w(t[2]), w(t[2])]);
+    }
     let w = |p: [f32; 3]| [0, 1, 2].map(|k| p[k] as f64 + origin[k]);
     for o in objects {
         let (name, _) = layer(o.kind);

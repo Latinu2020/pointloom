@@ -729,6 +729,21 @@ impl Modeller {
         self.grab.is_some()
     }
 
+    /// The elements as triangles for a drawing, each with the DXF layer of its kind (local coordinates).
+    pub fn triangles(&self) -> Vec<(&'static str, [[f64; 3]; 3])> {
+        let layers = crate::processing::dxf::MODEL_LAYERS;
+        let mut out = Vec::new();
+        for (roles, layer) in [(&[Role::Pipe][..], layers[0].0), (&[Role::Beam, Role::Column][..], layers[1].0), (&[Role::Wall][..], layers[2].0), (&[Role::Slab][..], layers[3].0)] {
+            let mut one = Modeller { members: self.members.iter().filter(|m| roles.contains(&m.role)).cloned().collect(), ..Default::default() };
+            if roles[0] == Role::Pipe {
+                one.fittings = self.fittings.clone();
+            }
+            let v: Vec<[f64; 3]> = one.solids().iter().map(|s| s.pos.map(|c| c as f64)).collect();
+            out.extend(v.chunks_exact(3).map(|t| (layer, [t[0], t[1], t[2]])));
+        }
+        out
+    }
+
     /// The elements as shaded triangles for the 3D view.
     pub fn solids(&self) -> Vec<Solid> {
         let mut out = Vec::new();
@@ -1482,6 +1497,21 @@ impl Modeller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drawing_gets_each_kind_on_its_layer() {
+        let pipe = Member { role: Role::Pipe, item: Family::Pipe.items().remove(3), start: [0.0; 3], axis: [1.0, 0.0, 0.0], xdir: [0.0, 0.0, 1.0], length: 2.0, rms: 0.0, covered: 1.0, outline: Vec::new(), alt: None };
+        let wall = Member { role: Role::Wall, item: crate::processing::catalog::Item { name: "W".into(), sec: Section::Rect { w: 4.0, h: 0.2 } }, axis: [0.0, 0.0, 1.0], xdir: [1.0, 0.0, 0.0], length: 3.0, ..pipe.clone() };
+        let m = Modeller { members: vec![pipe, wall], ..Default::default() };
+        let t = m.triangles();
+        let on = |l: &str| t.iter().filter(|x| x.0 == l).count();
+        assert!(on("MODEL_PIPES") > 0 && on("MODEL_WALLS") == 12 && on("MODEL_STEEL") == 0, "{} {}", on("MODEL_PIPES"), on("MODEL_WALLS"));
+        let path = std::env::temp_dir().join(format!("pointloom_{}.dxf", std::process::id()));
+        crate::processing::dxf::write(&[], &t, [100.0, 0.0, 0.0], &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(text.matches("3DFACE\n8\nMODEL_WALLS").count(), 12);
+    }
 
     #[test]
     fn the_same_element_made_twice_stays_once() {
