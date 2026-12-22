@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>Pointloom</Name>
+    <Assembly>Pointloom\Pointloom.Revit.dll</Assembly>
+    <FullClassName>Pointloom.App</FullClassName>
+    <AddInId>8E0B6B7C-5E0C-4B3A-9C61-2B3B7E0F4A51</AddInId>
+    <VendorId>Latinu2020</VendorId>
+    <VendorDescription>Latinu2020</VendorDescription>
+  </AddIn>
+</RevitAddIns>

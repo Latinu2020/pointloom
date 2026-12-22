@@ -50,14 +50,16 @@ Left mouse rotates, right mouse pans, the wheel zooms, double-click fits everyth
 
 ## Revit
 
-### Pointloom button in Revit (pyRevit)
+### Pointloom buttons in Revit 2025
 
-With [pyRevit](https://github.com/pyrevitlabs/pyRevit) installed, Revit gets a **Pointloom** tab with two buttons:
+The add-in gives Revit a **Pointloom** tab with two buttons, with no pyRevit needed:
 
 1. **Pointloom** opens the app for the open project. Open the scan, model the elements, then press **Send to Revit** in the top bar.
 2. **Import** builds what was sent as native pipes, elbows, tees, beams, columns, walls and slabs, in one undo step, and selects them. A second import asks whether to replace the elements of the first one or to add the new ones beside them, so nothing is doubled by mistake. When the project has shared coordinates it also asks where to place them.
 
-Install: unzip the release to a folder (for example `C:\Tools\Pointloom`), then in a terminal run `pyrevit extensions paths add C:\Tools\Pointloom` and reload pyRevit. The button finds `pointloom.exe` beside the extension; if it can't, it asks once. Import runs on pyRevit's CPython 3 engine.
+Install: run `Pointloom-<version>-setup.exe` from the [latest release](https://github.com/Latinu2020/pointloom/releases/latest) with Revit closed. It needs no administrator rights. Without the setup, copy the content of the zip's `RevitAddin` folder into `%APPDATA%\Autodesk\Revit\Addins\2025`. The add-in is not signed, so Revit asks on the first start whether to load it.
+
+pyRevit users can instead use `Pointloom.extension` from the zip (`pyrevit extensions paths add <folder>`). Use one of the two, or the tab shows both sets of buttons.
 
 ### Dynamo graph
 

@@ -14,9 +14,16 @@ jobs:
       - run: cargo test --release
       - name: Check the Revit script reader
         run: python scripts/test_pointloom_to_revit.py
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Check and build the Revit add-in
+        run: |
+          dotnet run -c Release --project addin/Test
+          dotnet build -c Release addin/Pointloom.Revit
 
   release:
-    # a tag v<version> builds the zip and attaches it to the release (created if missing)
+    # a tag v<version> builds the zip and the setup and attaches them to the release (created if missing)
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: windows-latest
@@ -26,19 +33,34 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet build -c Release addin/Pointloom.Revit
       - name: Zip
         shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
           Copy-Item target/release/pointloom.exe, scripts/pointloom_to_revit.py .
           Copy-Item -Recurse revit/Pointloom.extension .
-          Compress-Archive -Path pointloom.exe, pointloom_to_revit.py, Pointloom.extension -DestinationPath "Pointloom-$v-windows-x64.zip"
+          New-Item -ItemType Directory -Force RevitAddin/Pointloom | Out-Null
+          Copy-Item addin/Pointloom.addin RevitAddin
+          Copy-Item addin/Pointloom.Revit/bin/Release/net8.0-windows/Pointloom.Revit.dll RevitAddin/Pointloom
+          Compress-Archive -Path pointloom.exe, pointloom_to_revit.py, Pointloom.extension, RevitAddin -DestinationPath "Pointloom-$v-windows-x64.zip"
+      - name: Setup
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          & $iscc.FullName "/DVersion=$v" scripts\pointloom.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $f = Get-ChildItem Pointloom-*-windows-x64.zip
+          $f = Get-ChildItem Pointloom-*-windows-x64.zip, Pointloom-*-setup.exe
           gh release view "${{ github.ref_name }}" 2>$null
           if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" --generate-notes }
-          gh release upload "${{ github.ref_name }}" $f.FullName --clobber
+          gh release upload "${{ github.ref_name }}" @($f.FullName) --clobber

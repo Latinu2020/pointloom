@@ -26,7 +26,7 @@ def ids_file(data):
 
 
 def candidates():
-    """pointloom.exe as saved before, beside the extension (release zip), or built in the repository."""
+    """pointloom.exe as saved before, beside the extension (release zip), built in the repository, or installed by the setup."""
     out = []
     if os.path.isfile(SETTING):
         with open(SETTING) as f:
@@ -34,6 +34,7 @@ def candidates():
     root = os.path.dirname(EXTENSION)
     out.append(os.path.join(root, "pointloom.exe"))
     out.append(os.path.join(os.path.dirname(root), "target", "release", "pointloom.exe"))
+    out.append(os.path.join(os.path.dirname(HOME), "Programs", "Pointloom", "pointloom.exe"))
     return out
 
 
