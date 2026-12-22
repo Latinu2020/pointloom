@@ -24,7 +24,7 @@ Take `Pointloom-<version>-windows-x64.zip` from the [latest release](https://git
 | | |
 |---|---|
 | **Mesh** | A clean surface that follows the points and stays open where there are none, or a closed solid (Poisson) for 3D printing. Export to OBJ, PLY (with the scan's coordinates and colours) or STL. |
-| **Objects** | Detects walls, floors, sloped planes and pipes (diameter and axis included), colours them in the 3D view and exports them to DXF. Wrong detections can be deleted before export. |
+| **Objects** | Detects walls, floors, sloped planes and pipes (diameter and axis included), colours them in the 3D view and exports them to DXF. Wrong detections can be deleted before export. With the section box on, only the points inside it are searched. |
 | **Contours** | A plan section at a height you choose, a vertical façade section in a direction you choose, or terrain contour lines at an interval you choose. |
 | **Verification** | The contour is drawn over the points of its slice and reports the share of points within 3 cm and the mean deviation. A measure tool gives distances between two clicks. |
 | **DXF** | Metres, world coordinates, 3D polylines and 3D faces on named layers (below). |

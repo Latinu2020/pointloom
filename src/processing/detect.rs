@@ -530,6 +530,14 @@ mod tests {
         assert!((dist2(a, b).sqrt() - 3.0).abs() < 0.3);
     }
 
+    #[test]
+    fn a_section_box_limits_the_detection() {
+        // around the pipe, clear of the wall and the floor
+        let cut = scene().inside([1.5, 0.0, 0.5], [3.5, 6.0, 2.5]);
+        let d = detect(&cut, Quality::Normal, &AtomicBool::new(false), &|_, _| {}).unwrap();
+        assert_eq!(d.objects.iter().map(|o| o.kind).collect::<Vec<_>>(), [Kind::Pipe]);
+    }
+
     fn cloud_of(points: Vec<[f32; 3]>) -> Cloud {
         let mut rng = StdRng::seed_from_u64(11);
         let pts: Vec<Pt> = points.iter().map(|p| Pt { pos: p.map(|c| c + rng.gen_range(-0.004..0.004f32)), rgb: [200; 3], intensity: 0, class: 0, file: 0, _pad: [0; 2] }).collect();

@@ -145,6 +145,22 @@ impl Cloud {
         Cloud { total: points.len() as u64, points, cells, min, max, ..Default::default() }
     }
 
+    /// A copy with only the points in the box `lo..hi`, its extent included: the spacing of the detection follows it.
+    pub fn inside(&self, lo: [f32; 3], hi: [f32; 3]) -> Cloud {
+        let mut points: Vec<Pt> = self.near_box(lo, hi).into_iter().flatten().filter(|p| (0..3).all(|k| p.pos[k] >= lo[k] && p.pos[k] <= hi[k])).copied().collect();
+        let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &points {
+            for k in 0..3 {
+                (min[k], max[k]) = (min[k].min(p.pos[k]), max[k].max(p.pos[k]));
+            }
+        }
+        if points.is_empty() {
+            (min, max) = (lo, lo);
+        }
+        let cells = build_index(&mut points, min, max);
+        Cloud { total: points.len() as u64, points, cells, min, max, core: [min, max], origin: self.origin, has_rgb: self.has_rgb, colourful: self.colourful, gain: self.gain }
+    }
+
     /// The points of every cell whose box `hit` accepts, as slices to go through in parallel. Without an index, all of
     /// them in pieces of 65 536.
     pub fn chunks(&self, hit: impl Fn(&[f32; 3], &[f32; 3]) -> bool) -> Vec<&[Pt]> {

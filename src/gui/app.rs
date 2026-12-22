@@ -617,7 +617,14 @@ impl App {
     fn find(&mut self) {
         let Some(cloud) = self.cloud.clone() else { return };
         let q = self.params.quality;
-        self.run(move |cancel, say| Ok(Done::Found(detect(&cloud, q, cancel, say)?)));
+        let cut = self.sbox.on.then_some((self.sbox.lo, self.sbox.hi));
+        self.run(move |cancel, say| {
+            let cloud = match cut {
+                Some((lo, hi)) => std::sync::Arc::new(cloud.inside(lo, hi)),
+                None => cloud,
+            };
+            Ok(Done::Found(detect(&cloud, q, cancel, say)?))
+        });
     }
 
     /// The detected objects to export with the modelled elements, in the scan's coordinates: of the kinds ticked, less
