@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "pointloom"
-version = "2.10.3"
+version = "2.11.0"
 dependencies = [
  "anyhow",
  "e57",
