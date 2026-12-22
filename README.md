@@ -84,6 +84,7 @@ Options: `--quality rapid|normal|fin`, `--solid`, `--cell <m>`, `--smooth 0..10`
 - **Surface** (`surface.rs`): even points → normals → normals aligned between neighbours → signed distance on a sparse grid → zero level surface. Faces appear only where there are points.
 - **Closed solid** (`poisson.rs`): Poisson reconstruction on a grid.
 - **Objects** (`detect.rs`): planes grow from points with the same normal on the same plane; from what remains, RANSAC finds cylinders. Strips of a pipe wall are not reported as walls.
+- **Measuring** (`refine.rs`): every detected plane and pipe is fitted again on all the loaded points, so sizes do not depend on the thinning used to find them. `detect --quality fin` also finds smaller objects.
 - **Contours** (`contour.rs`): the slice is put on a grid, thinned to a line and traced; the terrain is the lowest point of each cell (no roofs or trees), with lines by marching squares.
 - **DXF** (`dxf.rs`) and **3D view** (`render.rs`, one draw call per layer on the GPU).
 

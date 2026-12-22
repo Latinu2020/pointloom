@@ -13,6 +13,7 @@ pub mod mesh;
 pub mod place;
 pub mod poisson;
 pub mod project;
+mod refine;
 pub mod revit;
 mod semantic;
 pub mod surface;

@@ -107,10 +107,10 @@ impl Detection {
     }
 }
 
-fn v(p: [f32; 3]) -> V {
+pub(super) fn v(p: [f32; 3]) -> V {
     V::new(p[0] as f64, p[1] as f64, p[2] as f64)
 }
-fn f(p: V) -> [f32; 3] {
+pub(super) fn f(p: V) -> [f32; 3] {
     [p.x as f32, p.y as f32, p.z as f32]
 }
 
@@ -127,12 +127,12 @@ fn fit_plane(pts: &[Node], ids: &[u32]) -> (V, V) {
 }
 
 /// The value at `t` (0..1) of a list.
-fn pick(sorted: &[f64], t: f64) -> f64 {
+pub(super) fn pick(sorted: &[f64], t: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * t) as usize]
 }
 
 /// The rectangle around the points of a plane, without the stray ones, and its two sides.
-fn rectangle(pts: &[Node], ids: &[u32], c: V, n: V) -> ([[f32; 3]; 4], f64, f64) {
+pub(super) fn rectangle(pts: &[Node], ids: &[u32], c: V, n: V) -> ([[f32; 3]; 4], f64, f64) {
     let (u, w) = if n.z.abs() < 0.5 {
         // a wall: one side along the floor, the other up
         let u = n.cross(&V::z()).normalize();
@@ -452,6 +452,8 @@ pub fn detect(cloud: &Cloud, quality: Quality, cancel: &AtomicBool, say: &dyn Fn
     let (mut label, mut objs) = (vec![0u32; pts.len()], Vec::new());
     planes(&pts, s, &ix, &mut label, &mut objs, cancel, say)?;
     pipes(&pts, s, &ix, &mut label, &mut objs, cancel, say)?;
+    say(0.96, tr!("Măsor pe toate punctele", "Measuring on all the points"));
+    super::refine::refine(cloud, &pts, s, &label, &mut objs);
     say(0.97, tr!("Aranjez rezultatul", "Arranging the result"));
     // planes that are only strips of a pipe wall are not walls
     let axes: Vec<(V, V, f64)> = objs.iter().filter_map(|o| if let Shape::Pipe { a, b, r } = o.shape { Some((v(a), (v(b) - v(a)).normalize(), r as f64)) } else { None }).collect();
@@ -601,5 +603,33 @@ mod tests {
         }
         let found = pipes_in(p);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// A large floor makes the detection points coarse (several cm); the wall and the pipe seen from one side must still
+    /// come out to the millimetre, as they are measured on all the points.
+    #[test]
+    fn sizes_are_measured_on_all_the_points() {
+        let mut p: Vec<[f32; 3]> = (0..1500).flat_map(|a| (0..1000).map(move |b| [a as f32 * 0.02, b as f32 * 0.02, 0.0])).collect();
+        p.extend((0..500).flat_map(|a| (0..250).map(move |b| [3.013, a as f32 * 0.012, 0.5 + b as f32 * 0.012])));
+        for a in 0..800 {
+            for k in 0..80 {
+                let t = (k as f32 / 80.0 - 0.5) * 180f32.to_radians();
+                p.push([10.0 + 0.207 * t.cos(), 2.0 + a as f32 * 0.01, 1.5 + 0.207 * t.sin()]);
+            }
+        }
+        let mut c = cloud_of(p);
+        (c.max, c.core[1]) = ([30.0, 20.0, 4.0], [30.0, 20.0, 4.0]);
+        let d = detect(&c, Quality::Fast, &AtomicBool::new(false), &|_, _| {}).unwrap();
+        assert!(d.spacing > 0.04, "spacing {}", d.spacing);
+        let pipe = d.objects.iter().find_map(|o| if let Shape::Pipe { r, a, .. } = o.shape { Some((r, a)) } else { None }).expect("pipe");
+        assert!((pipe.0 - 0.207).abs() < 0.002, "radius {}", pipe.0);
+        assert!((pipe.1[0] - 10.0).abs() < 0.003 && (pipe.1[2] - 1.5).abs() < 0.003, "axis {:?}", pipe.1);
+        let x = d.objects.iter().find_map(|o| match o.shape {
+            Shape::Plane { corners } if o.kind != Kind::Floor && (corners[0][0] - 3.0).abs() < 0.1 => Some(corners.map(|c| c[0])),
+            _ => None,
+        });
+        for x in x.expect("wall") {
+            assert!((x - 3.013).abs() < 0.001, "wall at {x}");
+        }
     }
 }

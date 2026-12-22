@@ -81,7 +81,13 @@ fn detect_cli(args: &[String]) -> anyhow::Result<()> {
     let never = AtomicBool::new(false);
     let cloud = Cloud::load(&inputs, &never, &|_, _| {})?;
     let t = std::time::Instant::now();
-    let d = processing::detect(&cloud, Quality::Normal, &never, &|_, _| {})?;
+    let quality = match args.iter().position(|a| a == "--quality").and_then(|i| args.get(i + 1)).map(String::as_str) {
+        None | Some("normal") => Quality::Normal,
+        Some("rapid") => Quality::Fast,
+        Some("fin") => Quality::Fine,
+        Some(v) => tr!(anyhow::bail!("Calitate necunoscută: {v}"), anyhow::bail!("Unknown quality: {v}")),
+    };
+    let d = processing::detect(&cloud, quality, &never, &|_, _| {})?;
     tr!(println!("{} obiecte în {:.1} s (puncte la {:.1} cm)", d.objects.len(), t.elapsed().as_secs_f32(), d.spacing * 100.0), println!("{} objects in {:.1} s (points at {:.1} cm)", d.objects.len(), t.elapsed().as_secs_f32(), d.spacing * 100.0));
     for k in processing::Kind::ALL {
         let all: Vec<_> = d.objects.iter().filter(|o| o.kind == k).collect();
